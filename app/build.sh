@@ -15,6 +15,12 @@ swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos13.0" \
 
 cp "$root/guard.sh" "$root/install.sh" "$root/uninstall.sh" "$root/status.sh" "$root/local.ai-route-guard.plist" "$out/Contents/Resources/"
 
+# Иконка рисуется кодом (app/icon.swift) и собирается в .icns
+icondir="$here/build/icon"
+mkdir -p "$icondir"
+swift "$here/icon.swift" "$icondir" >/dev/null
+iconutil -c icns "$icondir/AppIcon.iconset" -o "$out/Contents/Resources/AppIcon.icns"
+
 cat > "$out/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -24,6 +30,7 @@ cat > "$out/Contents/Info.plist" <<'PLIST'
   <key>CFBundleName</key><string>AI Route Guard</string>
   <key>CFBundleDisplayName</key><string>AI Route Guard</string>
   <key>CFBundleExecutable</key><string>AIRouteGuard</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>2026.11.20</string>
   <key>CFBundleVersion</key><string>1</string>
