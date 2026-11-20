@@ -100,26 +100,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         prevLevel = lv
     }
 
-    // Щит из SF Symbols: цвет и знак внутри показывают состояние; без службы — обычный серый щит.
     func updateButton(_ lv: Level) {
-        let (symbol, color): (String, NSColor?) = {
+        let (dot, color): (String, NSColor) = {
             switch lv {
-            case .ok: return ("checkmark.shield.fill", .systemGreen)
-            case .blocked: return ("xmark.shield.fill", .systemOrange)
-            case .alert: return ("exclamationmark.shield.fill", .systemRed)
-            case .noService: return ("shield", nil)
+            case .ok: return ("●", .systemGreen)
+            case .blocked: return ("●", .systemOrange)
+            case .alert: return ("●", .systemRed)
+            case .noService: return ("○", .secondaryLabelColor)
             }
         }()
-        var config = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
-        if let color = color { config = config.applying(NSImage.SymbolConfiguration(paletteColors: [color])) }
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: headline(lv))?.withSymbolConfiguration(config)
-        image?.isTemplate = (color == nil)
-        guard let button = item.button else { return }
-        button.image = image
-        button.imagePosition = .imageLeading
-        let label = status.map { $0.country.isEmpty ? "" : " " + $0.country } ?? ""
-        button.attributedTitle = NSAttributedString(string: label, attributes: [.font: NSFont.menuBarFont(ofSize: 0)])
-        button.toolTip = headline(lv)
+        let s = NSMutableAttributedString(string: dot, attributes: [.foregroundColor: color])
+        let label = status.map { $0.country.isEmpty ? "AI" : $0.country } ?? "AI"
+        s.append(NSAttributedString(string: " " + label, attributes: [.font: NSFont.menuBarFont(ofSize: 0)]))
+        item.button?.attributedTitle = s
+        item.button?.toolTip = headline(lv)
     }
 
     func headline(_ lv: Level) -> String {
