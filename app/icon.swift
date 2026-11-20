@@ -1,7 +1,6 @@
 // Рисует иконку AI Route Guard и собирает AppIcon.icns.
 //   swift app/icon.swift <папка-вывода>
-// Идея: щит, внутри маршрут — одна ветка идёт вверх в «туннель» (зелёная точка),
-// другая упирается в заслонку (blackhole).
+// Идея: щит, внутри — переключатель kill switch во включённом положении.
 
 import AppKit
 
@@ -58,40 +57,20 @@ func drawIcon() -> NSImage {
     NSGradient(colors: [rgb(0xFFFFFF), rgb(0xE3EFE9)])!.draw(in: shield, angle: -90)
     NSGraphicsContext.restoreGraphicsState()
 
-    // Маршрут внутри щита.
+    // Переключатель kill switch в положении «включено».
     let ink = rgb(0x0F4535)
-    ink.setStroke()
-    let route = NSBezierPath()
-    route.lineWidth = 40
-    route.lineCapStyle = .round
-    route.lineJoinStyle = .round
-    route.move(to: NSPoint(x: 512, y: 320))
-    route.line(to: NSPoint(x: 512, y: 600))
-    route.stroke()
-
-    let branch = NSBezierPath()
-    branch.lineWidth = 40
-    branch.lineCapStyle = .round
-    branch.move(to: NSPoint(x: 512, y: 400))
-    branch.curve(to: NSPoint(x: 606, y: 470), controlPoint1: NSPoint(x: 512, y: 445), controlPoint2: NSPoint(x: 555, y: 470))
-    branch.stroke()
-
-    // Заслонка в конце боковой ветки (blackhole).
-    let bar = NSBezierPath()
-    bar.lineWidth = 40
-    bar.lineCapStyle = .round
-    bar.move(to: NSPoint(x: 640, y: 425))
-    bar.line(to: NSPoint(x: 640, y: 515))
-    rgb(0xD9534F).setStroke()
-    bar.stroke()
-
-    // Зелёная точка — туннель Happ.
-    let dot = NSBezierPath(ovalIn: NSRect(x: 512 - 60, y: 640 - 60, width: 120, height: 120))
-    rgb(0x34C759).setFill()
-    dot.fill()
-    ink.setStroke()
-    dot.lineWidth = 22
-    dot.stroke()
+    let pill = NSBezierPath(roundedRect: NSRect(x: 512 - 160, y: 520 - 84, width: 320, height: 168), xRadius: 84, yRadius: 84)
+    ink.setFill()
+    pill.fill()
+    let knob = NSBezierPath(ovalIn: NSRect(x: 512 + 76 - 66, y: 520 - 66, width: 132, height: 132))
+    NSGraphicsContext.saveGraphicsState()
+    let sh3 = NSShadow()
+    sh3.shadowColor = NSColor.black.withAlphaComponent(0.35)
+    sh3.shadowBlurRadius = 10
+    sh3.shadowOffset = NSSize(width: 0, height: -4)
+    sh3.set()
+    NSGradient(colors: [rgb(0x4CD964), rgb(0x2DB14F)])!.draw(in: knob, angle: -90)
+    NSGraphicsContext.restoreGraphicsState()
 
     img.unlockFocus()
     return img
