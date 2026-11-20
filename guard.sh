@@ -275,7 +275,9 @@ write_status() { # $1 = сейчас, $2 = utun Happ или пусто
   total=0; via=0
   if [ -f "$STATE" ]; then
     total=$(wc -l < "$STATE" | tr -d ' ')
-    [ -n "$2" ] && via=$(printf '%s\n' "$ROUTES" | awk -v i="$2" 'NR == FNR { w[$1 "/32"] = 1; next }
+    # netstat пишет x.y.z.0/32 как x.y.z/32 - приводим имена к его виду
+    [ -n "$2" ] && via=$(printf '%s\n' "$ROUTES" | awk -v i="$2" '
+      NR == FNR { s = $1; while (s ~ /\.0$/ && s ~ /\..*\./) sub(/\.0$/, "", s); w[s "/32"] = 1; next }
       $1 in w && $3 !~ /I/ && $4 == i { c++ } END { print c + 0 }' "$STATE" -)
   fi
   dir=$(dirname "$STATUS_FILE"); [ -d "$dir" ] || mkdir -p -m 755 "$dir"
