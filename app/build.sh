@@ -40,9 +40,11 @@ codesign --verify --verbose=1 "$out"
 echo "Собрано: $out"
 
 if [ "${1:-}" = "install" ]; then
-  mkdir -p "$HOME/Applications"
+  # /Applications доступна на запись пользователям из группы admin; иначе - ~/Applications
+  dest=/Applications; [ -w "$dest" ] || { dest="$HOME/Applications"; mkdir -p "$dest"; }
   pkill -x AIRouteGuard 2>/dev/null || true
-  rm -rf "$HOME/Applications/AI Route Guard.app"
-  cp -R "$out" "$HOME/Applications/"
-  echo "Установлено: $HOME/Applications/AI Route Guard.app"
+  rm -rf "$dest/AI Route Guard.app"
+  cp -R "$out" "$dest/"
+  echo "Установлено: $dest/AI Route Guard.app"
+  open "$dest/AI Route Guard.app"
 fi

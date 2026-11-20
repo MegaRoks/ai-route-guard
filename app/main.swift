@@ -281,14 +281,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func toggleLogin() {
         let fm = FileManager.default
-        if fm.fileExists(atPath: LOGIN_AGENT) { try? fm.removeItem(atPath: LOGIN_AGENT); return }
-        let plist: [String: Any] = [
-            "Label": "local.ai-route-guard.app",
-            "ProgramArguments": ["/usr/bin/open", "-a", Bundle.main.bundlePath],
-            "RunAtLoad": true,
-        ]
-        try? fm.createDirectory(atPath: (LOGIN_AGENT as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-        (plist as NSDictionary).write(toFile: LOGIN_AGENT, atomically: true)
+        do {
+            if fm.fileExists(atPath: LOGIN_AGENT) {
+                try fm.removeItem(atPath: LOGIN_AGENT)
+                notify("AI Route Guard", "Запуск при входе выключен")
+                return
+            }
+            let plist: [String: Any] = [
+                "Label": "local.ai-route-guard.app",
+                "ProgramArguments": ["/usr/bin/open", "-a", Bundle.main.bundlePath],
+                "RunAtLoad": true,
+            ]
+            try fm.createDirectory(atPath: (LOGIN_AGENT as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+            let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            try data.write(to: URL(fileURLWithPath: LOGIN_AGENT), options: .atomic)
+            notify("AI Route Guard", "Запуск при входе включён")
+        } catch {
+            notify("AI Route Guard", "Не удалось изменить запуск при входе: \(error.localizedDescription)")
+        }
     }
 
     @objc func quit() { NSApp.terminate(nil) }
