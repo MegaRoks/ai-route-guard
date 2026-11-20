@@ -36,7 +36,8 @@ Happ подключён, но основным остался Wi-Fi) и пере
 | `install.sh` / `uninstall.sh` | установка и полное удаление службы со всеми маршрутами |
 | `status.sh` | состояние без root |
 | `local.ai-route-guard.plist` | описание службы для launchd |
-| `app/main.swift`, `app/build.sh` | приложение «AI Route Guard» для строки меню |
+| `app/main.swift`, `app/build.sh`, `app/icon.swift` | приложение «AI Route Guard» для строки меню и его иконка |
+| `happ/config-routing.json` | профиль маршрутизации Happ: РФ напрямую, ИИ-домены всегда через прокси. В 3x-ui отдаётся как `happ://routing/onadd/<base64 этого JSON>` |
 
 ## Приложение в строке меню
 

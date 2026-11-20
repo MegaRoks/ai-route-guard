@@ -26,7 +26,7 @@ cat > "$out/Contents/Info.plist" <<'PLIST'
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleIdentifier</key><string>local.ai-route-guard</string>
+  <key>CFBundleIdentifier</key><string>local.ai-route-guard.menubar</string>
   <key>CFBundleName</key><string>AI Route Guard</string>
   <key>CFBundleDisplayName</key><string>AI Route Guard</string>
   <key>CFBundleExecutable</key><string>AIRouteGuard</string>
@@ -42,7 +42,7 @@ cat > "$out/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-codesign --force --sign - --identifier local.ai-route-guard "$out"
+codesign --force --sign - --identifier local.ai-route-guard.menubar "$out"
 codesign --verify --verbose=1 "$out"
 echo "Собрано: $out"
 
