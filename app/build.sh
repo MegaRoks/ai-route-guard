@@ -2,6 +2,7 @@
 # Сборка «AI Route Guard.app» без Xcode (нужны только Command Line Tools) и локальная подпись.
 #   ./app/build.sh            - собрать в app/build/
 #   ./app/build.sh install    - собрать и положить в /Applications (нет прав на запись - в ~/Applications)
+#   ./app/build.sh dmg        - собрать app/build/AI-Route-Guard-<версия>.dmg для другого Mac
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$here")
@@ -11,9 +12,17 @@ version=$(sed -n 's/^VERSION="\([0-9.]*\)".*/\1/p' "$root/guard.sh")   # вер�
 
 rm -rf "$out"
 mkdir -p "$out/Contents/MacOS" "$out/Contents/Resources"
-swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos13.0" \
-  -framework AppKit -framework UserNotifications \
-  "$here/main.swift" -o "$out/Contents/MacOS/AIRouteGuard"
+# Universal: один и тот же файл работает на Apple Silicon и на Intel
+pids=()
+for arch in arm64 x86_64; do
+  swiftc -O -swift-version 5 -target "$arch-apple-macos13.0" \
+    -framework AppKit -framework UserNotifications \
+    "$here/main.swift" -o "$here/build/AIRouteGuard-$arch" &
+  pids+=($!)
+done
+for p in "${pids[@]}"; do wait "$p"; done
+lipo -create "$here/build/AIRouteGuard-arm64" "$here/build/AIRouteGuard-x86_64" -output "$out/Contents/MacOS/AIRouteGuard"
+rm -f "$here/build/AIRouteGuard-arm64" "$here/build/AIRouteGuard-x86_64"
 
 cp "$root/guard.sh" "$root/install.sh" "$root/uninstall.sh" "$root/status.sh" "$root/local.ai-route-guard.plist" "$out/Contents/Resources/"
 
@@ -47,6 +56,15 @@ PLIST
 codesign --force --sign - --identifier local.ai-route-guard.menubar "$out"
 codesign --verify --verbose=1 "$out"
 echo "Собрано: $out"
+
+if [ "${1:-}" = "dmg" ]; then
+  dmg="$here/build/AI-Route-Guard-$version.dmg"
+  stage=$(mktemp -d); trap 'rm -rf "$stage"' EXIT
+  cp -R "$out" "$stage/"
+  ln -s /Applications "$stage/Applications"
+  hdiutil create -quiet -ov -fs HFS+ -format UDZO -volname "AI Route Guard" -srcfolder "$stage" "$dmg"
+  echo "Образ: $dmg"
+fi
 
 if [ "${1:-}" = "install" ]; then
   # /Applications доступна на запись пользователям из группы admin; иначе - ~/Applications
