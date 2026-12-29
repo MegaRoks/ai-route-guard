@@ -3,12 +3,14 @@
 // Приложение только читает его, показывает, уведомляет и даёт кнопки.
 
 import AppKit
+import SwiftUI
 import UserNotifications
 
 let STATUS_PATH = "/var/run/ai-route-guard/status.json"
 let TRIGGER_PATH = "/Library/Application Support/ai-route-guard/check-now"
 let LOG_PATH = "/var/log/ai-route-guard.log"
 let DAEMON_PLIST = "/Library/LaunchDaemons/local.ai-route-guard.plist"
+let DAEMON_SCRIPT = "/usr/local/sbin/ai-route-guard"
 let LOGIN_AGENT = NSHomeDirectory() + "/Library/LaunchAgents/local.ai-route-guard.app.plist"
 let HAPP_BUNDLE = "su.ffg.happ"
 let HAPP_DOWN_NOTIFY_AFTER: TimeInterval = 15
@@ -34,11 +36,11 @@ struct Status: Decodable {
 // Уведомление о состоянии: у каждого вида одна запись в Центре уведомлений и кнопки под ситуацию.
 // Первая кнопка срабатывает и при нажатии на само уведомление.
 enum Note: String, CaseIterable {
-    case happDown, denied, network, service
+    case happDown, denied, network, service, test
 
-    var buttons: [Button] {
+    var buttons: [NoteButton] {
         switch self {
-        case .happDown: return [.openHapp]
+        case .happDown, .test: return [.openHapp]
         case .denied: return [.openHapp, .checkNow]
         case .network: return [.openNetwork]
         case .service: return [.openLog]
@@ -46,7 +48,7 @@ enum Note: String, CaseIterable {
     }
 }
 
-enum Button: String {
+enum NoteButton: String {
     case openHapp, checkNow, openNetwork, openLog
 
     var title: String {
@@ -103,7 +105,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     var prevVerdict = ""
     var happDownSince: Date?
     var happDownNotified = false
-    var notificationsViaUN = true
+    let panels = NotePanels()
+    let settings = SettingsModel()
+    var settingsWindow: NSWindow?
 
     func applicationDidFinishLaunching(_ n: Notification) {
         menu.delegate = self
@@ -115,9 +119,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                                    actions: note.buttons.map { UNNotificationAction(identifier: $0.rawValue, title: $0.title) },
                                    intentIdentifiers: [])
         }))
-        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
-            self.notificationsViaUN = granted
-        }
+        center.requestAuthorization(options: [.alert, .sound]) { _, _ in }   // отказ не страшен: покажем своё окошко
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.refresh() }
     }
@@ -130,6 +132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         updateButton(lv)
         notifyOnChanges(lv)
         prevLevel = lv
+        if settingsWindow?.isVisible == true { updateSettings() }
     }
 
     func updateButton(_ lv: Level) {
@@ -164,23 +167,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     // MARK: уведомления
 
+    // Системное уведомление, если macOS разрешает, иначе своё окошко: оно не требует разрешений.
     func notify(_ title: String, _ body: String, _ note: Note? = nil) {
-        if notificationsViaUN {
+        if let note = note, note != .test, !notesEnabled() { return }
+        let id = note?.rawValue ?? UUID().uuidString
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { s in
+            guard s.authorizationStatus == .authorized && s.alertSetting == .enabled else {
+                DispatchQueue.main.async { self.showPanel(id, title, body, note) }
+                return
+            }
             let c = UNMutableNotificationContent()
             c.title = title; c.body = body; c.sound = .default
             if let note = note { c.categoryIdentifier = note.rawValue }
-            UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: note?.rawValue ?? UUID().uuidString, content: c, trigger: nil)) { err in
-                if err != nil { DispatchQueue.main.async { self.notificationsViaUN = false; self.notify(title, body, note) } }
+            center.add(UNNotificationRequest(identifier: id, content: c, trigger: nil)) { err in
+                if err != nil { DispatchQueue.main.async { self.showPanel(id, title, body, note) } }
             }
-        } else {
-            let esc = { (s: String) in s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") }
-            runAppleScript("display notification \"\(esc(body))\" with title \"\(esc(title))\" sound name \"Basso\"")
         }
+    }
+
+    // Окошко о проблеме висит, пока она не уйдёт или его не закроют; остальные закрываются сами.
+    func showPanel(_ id: String, _ title: String, _ body: String, _ note: Note?) {
+        let lasting = note != nil && note != .test
+        if lasting { NSSound(named: "Basso")?.play() }
+        panels.show(id: id, title: title, text: body, buttons: note?.buttons ?? [], autoClose: lasting ? nil : 8) { [weak self] in self?.press($0) }
     }
 
     // Проблема ушла — убираем её уведомление.
     func clear(_ note: Note) {
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [note.rawValue])
+        panels.close(note.rawValue)
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent n: UNNotification,
@@ -190,7 +206,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive r: UNNotificationResponse,
                                 withCompletionHandler done: @escaping () -> Void) {
-        var button = Button(rawValue: r.actionIdentifier)
+        var button = NoteButton(rawValue: r.actionIdentifier)
         if r.actionIdentifier == UNNotificationDefaultActionIdentifier {
             button = Note(rawValue: r.notification.request.content.categoryIdentifier)?.buttons.first
         }
@@ -200,7 +216,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
     }
 
-    func press(_ button: Button) {
+    func press(_ button: NoteButton) {
         switch button {
         case .openHapp: openHapp()
         case .checkNow: checkNow()
@@ -265,24 +281,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         m.addItem(action("Проверить сейчас", #selector(checkNow), enabled: status != nil))
         if let st = status, st.happ_if.isEmpty || st.verdict == "deny" { m.addItem(action("Открыть Happ", #selector(openHapp))) }
         if let st = status, !st.problem.isEmpty { m.addItem(action("Открыть настройки сети", #selector(openNetwork))) }
-        m.addItem(action("Открыть журнал", #selector(openLog)))
-
-        let events = NSMenuItem(title: "Последние события", action: nil, keyEquivalent: "")
-        let sub = NSMenu()
-        let lines = lastLogLines(10)
-        if lines.isEmpty { sub.addItem(info("Журнал пуст")) }
-        for l in lines.reversed() { sub.addItem(info(l)) }
-        events.submenu = sub
-        m.addItem(events)
+        // Службу пора поставить или обновить - пункт прямо в меню; остальное в настройках
+        switch serviceState() {
+        case .missing: m.addItem(action("Установить службу…", #selector(installService)))
+        case .outdated: m.addItem(action("Обновить службу…", #selector(installService)))
+        case .current: break
+        }
 
         m.addItem(.separator())
-        let installed = FileManager.default.fileExists(atPath: DAEMON_PLIST)
-        m.addItem(action(installed ? "Обновить службу…" : "Установить службу…", #selector(installService)))
-        if installed { m.addItem(action("Удалить службу…", #selector(uninstallService))) }
-        let login = action("Запускать при входе", #selector(toggleLogin))
-        login.state = FileManager.default.fileExists(atPath: LOGIN_AGENT) ? .on : .off
-        m.addItem(login)
-        m.addItem(.separator())
+        m.addItem(action("Настройки…", #selector(openSettings)))
         m.addItem(action("Выйти", #selector(quit)))
     }
 
@@ -330,6 +337,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Network-Settings.extension")!)
     }
 
+    // MARK: окно настроек
+
+    func serviceState() -> ServiceState {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: DAEMON_PLIST), fm.fileExists(atPath: DAEMON_SCRIPT) else { return .missing }
+        guard let own = Bundle.main.path(forResource: "guard", ofType: "sh") else { return .current }
+        return fm.contentsEqual(atPath: own, andPath: DAEMON_SCRIPT) ? .current : .outdated
+    }
+
+    func updateSettings() {
+        settings.service = serviceState()
+        settings.running = status != nil
+        settings.login = FileManager.default.fileExists(atPath: LOGIN_AGENT)
+        settings.log = lastLogLines(6)
+        UNUserNotificationCenter.current().getNotificationSettings { s in
+            let ok = s.authorizationStatus == .authorized && s.alertSetting == .enabled
+            DispatchQueue.main.async { self.settings.systemNotes = ok }
+        }
+    }
+
+    @objc func openSettings() {
+        updateSettings()
+        if settingsWindow == nil {
+            let w = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(model: settings, app: self)))
+            w.title = "AI Route Guard — настройки"
+            w.styleMask = [.titled, .closable, .miniaturizable]
+            w.isReleasedWhenClosed = false
+            w.center()
+            settingsWindow = w
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    func testNote() { notify("Пробное уведомление", "Так приложение сообщит о блокировке или сбое.", .test) }
+
+    func openNotificationSettings() {
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension")!)
+    }
+
     @objc func openLog() {
         NSWorkspace.shared.open(URL(fileURLWithPath: LOG_PATH))
     }
@@ -350,6 +397,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     @objc func toggleLogin() {
         let fm = FileManager.default
+        defer { updateSettings() }
         do {
             if fm.fileExists(atPath: LOGIN_AGENT) {
                 try fm.removeItem(atPath: LOGIN_AGENT)

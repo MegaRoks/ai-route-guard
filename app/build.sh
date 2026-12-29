@@ -16,8 +16,8 @@ mkdir -p "$out/Contents/MacOS" "$out/Contents/Resources"
 pids=()
 for arch in arm64 x86_64; do
   swiftc -O -swift-version 5 -target "$arch-apple-macos13.0" \
-    -framework AppKit -framework UserNotifications \
-    "$here/main.swift" -o "$here/build/AIRouteGuard-$arch" &
+    -framework AppKit -framework SwiftUI -framework UserNotifications \
+    "$here/main.swift" "$here/settings.swift" -o "$here/build/AIRouteGuard-$arch" &
   pids+=($!)
 done
 for p in "${pids[@]}"; do wait "$p"; done
