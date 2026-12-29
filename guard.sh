@@ -5,7 +5,7 @@
 # Как устроено (самый узкий маршрут побеждает):
 #   160.79.104.0/24, 160.79.105.0/24   -> blackhole       всегда
 #   четыре /25 внутри них              -> utun Happ       пока Happ подключён и проверка пройдена
-#   160.79.104.0/23 от другого VPN    -> utun10          проигрывает обоим
+#   160.79.104.0/23 от другого VPN     -> utunN           проигрывает обоим
 # Пропал туннель Happ - ядро само удаляет маршруты /25, остаётся blackhole.
 #
 # ChatGPT/OpenAI живут на общих адресах Cloudflare, поэтому для них маршруты по доменам:
@@ -14,7 +14,7 @@
 # IPv6-адреса этих доменов просто закрываются: /128 -> blackhole (IPv6 у Happ нет), список в STATE6.
 # Адреса помнятся в STATE и снимаются через IP_TTL после того, как DNS перестал их называть.
 # Новый адрес, который приложение узнало раньше службы, до 30 с может идти по старому
-# маршруту (другой VPN), но не напрямую: под ним уже стоит маршрут другого VPN или blackhole.
+# маршруту (через другой VPN или напрямую).
 #
 # Запуск: от root через launchd (см. install.sh).
 # Проверка без изменений: DRY_RUN=1 STATE=/tmp/ips ./guard.sh --once
@@ -261,16 +261,11 @@ sync_openai6() { # $1 = 1 - снять всё
 }
 
 # --- Сторож основного интерфейса ---
-# другой VPN держит копию основного сетевого сервиса с OverridePrimary и не всегда обновляет её,
-# когда Happ появляется или пропадает. Отсюда два сбоя:
-#   - основным числится исчезнувший utun Happ: интернета нет, Happ не может переподключиться;
-#   - Happ подключён, но основным остался Wi-Fi: обычный трафик идёт мимо Happ.
-# Лечится переподключением другой VPN. Служба делает это сама (не чаще RECONNECT_COOLDOWN,
-# не больше RECONNECT_MAX раз подряд) и показывает уведомление. Системные настройки не трогает.
-STALE_AFTER="${STALE_AFTER:-6}"     # сколько секунд подряд терпеть сбой, прежде чем действовать
-RECONNECT_COOLDOWN=120              # минимум секунд между переподключениями другой VPN
-RECONNECT_MAX=3                     # после стольких безуспешных попыток подряд - только уведомление
-stale_since=0; stale_notified=0; last_reconnect=0; reconnect_tries=0
+# VPN-клиент может оставить основным интерфейс, которого уже нет: тогда интернета нет совсем.
+# Служба это замечает и сообщает, но чужие VPN и системные настройки не трогает.
+# Основной интерфейс не Happ - не сбой: обычный трафик может идти через другой VPN, ИИ всё равно идёт через Happ.
+STALE_AFTER="${STALE_AFTER:-6}"     # сколько секунд подряд терпеть сбой, прежде чем сообщить
+stale_since=0
 
 as_user() { # запустить команду от имени пользователя, сидящего за компьютером
   local u uid
@@ -286,55 +281,19 @@ notify() {
   as_user osascript -e "display notification \"$1\" with title \"ai-route-guard\" sound name \"Basso\"" >/dev/null 2>&1 &
 }
 
-othervpn_running() { pgrep -f '/OtherVPN/othervpn' >/dev/null 2>&1; }
-
-# Отключает и снова подключает все подключённые соединения другой VPN. Печатает их имена.
-reconnect_othervpn() {
-  if [ "$DRY_RUN" = 1 ]; then echo "[dry-run]"; return 0; fi
-  as_user osascript \
-    -e 'tell application "OtherVPN"' \
-    -e 'set names to {}' \
-    -e 'repeat with c in connections' \
-    -e 'if state of c is "Connected" then set end of names to (name of c as text)' \
-    -e 'end repeat' \
-    -e 'repeat with n in names' -e 'disconnect (contents of n)' -e 'end repeat' \
-    -e 'delay 4' \
-    -e 'repeat with n in names' -e 'connect (contents of n)' -e 'end repeat' \
-    -e 'end tell' \
-    -e "set AppleScript's text item delimiters to \", \"" \
-    -e 'return names as text' 2>&1
-}
-
-check_primary() { # $1 = сейчас, $2 = utun Happ или пусто
-  local problem=""
-  CUR_PROBLEM=""
+check_primary() { # $1 = сейчас
   pif=${TEST_PRIMARY:-$(printf 'show State:/Network/Global/IPv4\n' | scutil 2>/dev/null | awk '$1 == "PrimaryInterface" { print $3 }')}
-  if [ -n "$pif" ] && ! ifconfig "$pif" >/dev/null 2>&1; then
-    problem="основным числится $pif, которого нет - интернета нет"
-  elif [ -n "$2" ] && [ -n "$pif" ] && [ "$pif" != "$2" ]; then
-    problem="Happ подключён ($2), но основной интерфейс $pif - обычный трафик идёт мимо Happ"
-  fi
-
-  if [ -z "$problem" ]; then
-    [ "$stale_notified" != 0 ] && log "основной интерфейс снова в порядке: ${pif:-нет}"
-    stale_since=0; stale_notified=0; reconnect_tries=0
+  if [ -z "$pif" ] || ifconfig "$pif" >/dev/null 2>&1; then
+    [ -n "$CUR_PROBLEM" ] && log "основной интерфейс снова в порядке: ${pif:-нет}"
+    stale_since=0; CUR_PROBLEM=""
     return 0
   fi
-
-  CUR_PROBLEM=$problem
   [ "$stale_since" = 0 ] && stale_since=$1
   [ $(($1 - stale_since)) -ge "$STALE_AFTER" ] || return 0
-
-  if othervpn_running && [ "$reconnect_tries" -lt "$RECONNECT_MAX" ] &&
-     [ $(($1 - last_reconnect)) -ge "$RECONNECT_COOLDOWN" ]; then
-    last_reconnect=$1; reconnect_tries=$((reconnect_tries + 1)); stale_since=0; stale_notified=1
-    log "ВНИМАНИЕ: $problem. Переподключаю другой VPN (попытка $reconnect_tries из $RECONNECT_MAX)"
-    notify "Сбой сети: $problem. Переподключаю другой VPN."
-    ( r=$(reconnect_othervpn); log "другой VPN переподключён: ${r:-нет ответа}" ) &
-  elif [ "$stale_notified" = 0 ] || { [ "$reconnect_tries" -ge "$RECONNECT_MAX" ] && [ "$stale_notified" = 1 ]; }; then
-    log "ВНИМАНИЕ: $problem. Сам не исправлю - нужна твоя помощь"
-    notify "Сбой сети: $problem. Переподключи VPN вручную."
-    stale_notified=2
+  if [ -z "$CUR_PROBLEM" ]; then
+    CUR_PROBLEM="основным числится $pif, которого уже нет - интернет не работает"
+    log "ВНИМАНИЕ: $CUR_PROBLEM"
+    notify "Сбой сети: $CUR_PROBLEM. Переподключите VPN."
   fi
 }
 
@@ -353,16 +312,10 @@ write_status() { # $1 = сейчас, $2 = utun Happ или пусто
   fi
   dir=$(dirname "$STATUS_FILE"); [ -d "$dir" ] || mkdir -p -m 755 "$dir"
   tmp="$STATUS_FILE.tmp"
-  printf '{"version":"%s","ts":%s,"happ_if":"%s","verdict":"%s","country":"%s","egress_ip":"%s","primary_if":"%s","othervpn":%s,"claude_via":"%s","openai_total":%s,"openai_via_happ":%s,"openai6_open":%s,"problem":"%s","last_fix":%s,"fix_tries":%s}\n' \
-    "$VERSION" "$1" "$2" "$verdict" "$egress_country" "$egress_ip" "$pif" "$(othervpn_running && echo true || echo false)" \
-    "$claude_via" "$total" "$via" "$OPEN6" "$CUR_PROBLEM" "$last_reconnect" "$reconnect_tries" > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$STATUS_FILE"
+  printf '{"version":"%s","ts":%s,"happ_if":"%s","verdict":"%s","country":"%s","egress_ip":"%s","primary_if":"%s","claude_via":"%s","openai_total":%s,"openai_via_happ":%s,"openai6_open":%s,"problem":"%s"}\n' \
+    "$VERSION" "$1" "$2" "$verdict" "$egress_country" "$egress_ip" "$pif" \
+    "$claude_via" "$total" "$via" "$OPEN6" "$CUR_PROBLEM" > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$STATUS_FILE"
 }
-
-if [ "$MODE" = "--test-reconnect" ]; then   # sudo ai-route-guard --test-reconnect
-  echo "Переподключаю другой VPN так же, как это сделает служба..."
-  r=$(reconnect_othervpn); echo "Ответ: ${r:-нет ответа}"
-  exit 0
-fi
 
 if [ "$MODE" = "--cleanup" ]; then
   ROUTES=$(netstat -rn -f inet 2>/dev/null)
@@ -430,7 +383,7 @@ while :; do
   ok=0; [ -n "$ifc" ] && [ "$verdict" = ok ] && ok=1
   sync_openai "$ifc" "$ok"
   sync_openai6
-  check_primary "$now" "$ifc"
+  check_primary "$now"
   [ -n "$ifc" ] || { egress_country=""; egress_ip=""; }
   write_status "$now" "$ifc"
 

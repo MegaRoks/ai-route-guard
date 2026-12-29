@@ -48,7 +48,7 @@ cat > "$out/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
   <key>NSAppleEventsUsageDescription</key>
-  <string>Чтобы переподключать другой VPN и устанавливать службу маршрутов.</string>
+  <string>Чтобы устанавливать службу маршрутов.</string>
 </dict>
 </plist>
 PLIST

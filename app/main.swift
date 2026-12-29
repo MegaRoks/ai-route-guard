@@ -10,6 +10,7 @@ let TRIGGER_PATH = "/Library/Application Support/ai-route-guard/check-now"
 let LOG_PATH = "/var/log/ai-route-guard.log"
 let DAEMON_PLIST = "/Library/LaunchDaemons/local.ai-route-guard.plist"
 let LOGIN_AGENT = NSHomeDirectory() + "/Library/LaunchAgents/local.ai-route-guard.app.plist"
+let HAPP_BUNDLE = "su.ffg.happ"
 let HAPP_DOWN_NOTIFY_AFTER: TimeInterval = 15
 
 struct Status: Decodable {
@@ -20,17 +21,42 @@ struct Status: Decodable {
     let country: String
     let egress_ip: String
     let primary_if: String
-    let othervpn: Bool
     let claude_via: String
     let openai_total: Int
     let openai_via_happ: Int
     let openai6_open: Int?   // незакрытые IPv6-адреса; служба старой версии поле не пишет
     let problem: String
-    let last_fix: Int
-    let fix_tries: Int
 
     var claudeOK: Bool { !happ_if.isEmpty && claude_via == happ_if }
     var openaiOK: Bool { openai_total > 0 && openai_via_happ == openai_total && (openai6_open ?? 0) == 0 }
+}
+
+// Уведомление о состоянии: у каждого вида одна запись в Центре уведомлений и кнопки под ситуацию.
+// Первая кнопка срабатывает и при нажатии на само уведомление.
+enum Note: String, CaseIterable {
+    case happDown, denied, network, service
+
+    var buttons: [Button] {
+        switch self {
+        case .happDown: return [.openHapp]
+        case .denied: return [.openHapp, .checkNow]
+        case .network: return [.openNetwork]
+        case .service: return [.openLog]
+        }
+    }
+}
+
+enum Button: String {
+    case openHapp, checkNow, openNetwork, openLog
+
+    var title: String {
+        switch self {
+        case .openHapp: return "Открыть Happ"
+        case .checkNow: return "Проверить снова"
+        case .openNetwork: return "Настройки сети"
+        case .openLog: return "Открыть журнал"
+        }
+    }
 }
 
 enum Level { case ok, blocked, alert, noService }
@@ -50,11 +76,6 @@ func level(_ st: Status?) -> Level {
     return .ok
 }
 
-func hhmm(_ epoch: Int) -> String {
-    let f = DateFormatter(); f.dateFormat = "dd.MM HH:mm"
-    return f.string(from: Date(timeIntervalSince1970: TimeInterval(epoch)))
-}
-
 func lastLogLines(_ n: Int) -> [String] {
     guard let h = FileHandle(forReadingAtPath: LOG_PATH) else { return [] }
     defer { try? h.close() }
@@ -72,7 +93,7 @@ func runAppleScript(_ source: String) -> (ok: Bool, result: String) {
     return (true, out?.stringValue ?? "")
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let menu = NSMenu()
     var timer: Timer?
@@ -87,7 +108,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ n: Notification) {
         menu.delegate = self
         item.menu = menu
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        center.setNotificationCategories(Set(Note.allCases.map { note in
+            UNNotificationCategory(identifier: note.rawValue,
+                                   actions: note.buttons.map { UNNotificationAction(identifier: $0.rawValue, title: $0.title) },
+                                   intentIdentifiers: [])
+        }))
+        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
             self.notificationsViaUN = granted
         }
         refresh()
@@ -136,12 +164,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: уведомления
 
-    func notify(_ title: String, _ body: String) {
+    func notify(_ title: String, _ body: String, _ note: Note? = nil) {
         if notificationsViaUN {
             let c = UNMutableNotificationContent()
             c.title = title; c.body = body; c.sound = .default
-            UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil)) { err in
-                if err != nil { DispatchQueue.main.async { self.notificationsViaUN = false; self.notify(title, body) } }
+            if let note = note { c.categoryIdentifier = note.rawValue }
+            UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: note?.rawValue ?? UUID().uuidString, content: c, trigger: nil)) { err in
+                if err != nil { DispatchQueue.main.async { self.notificationsViaUN = false; self.notify(title, body, note) } }
             }
         } else {
             let esc = { (s: String) in s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") }
@@ -149,25 +178,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    // Проблема ушла — убираем её уведомление.
+    func clear(_ note: Note) {
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [note.rawValue])
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent n: UNNotification,
+                                withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
+        done([.banner, .list, .sound])
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive r: UNNotificationResponse,
+                                withCompletionHandler done: @escaping () -> Void) {
+        var button = Button(rawValue: r.actionIdentifier)
+        if r.actionIdentifier == UNNotificationDefaultActionIdentifier {
+            button = Note(rawValue: r.notification.request.content.categoryIdentifier)?.buttons.first
+        }
+        DispatchQueue.main.async {
+            if let button = button { self.press(button) }
+            done()
+        }
+    }
+
+    func press(_ button: Button) {
+        switch button {
+        case .openHapp: openHapp()
+        case .checkNow: checkNow()
+        case .openNetwork: openNetwork()
+        case .openLog: openLog()
+        }
+    }
+
     func notifyOnChanges(_ lv: Level) {
         let st = status
         if lv == .noService, prevLevel != nil, prevLevel != .noService {
-            notify("AI Route Guard", "Служба не отвечает: маршруты Claude и ChatGPT никто не охраняет.")
+            notify("AI Route Guard", "Служба не отвечает: маршруты Claude и ChatGPT никто не охраняет.", .service)
         }
+        if lv != .noService, prevLevel == .noService { clear(.service) }
         if let st = st {
             if !st.problem.isEmpty && prevProblem.isEmpty {
-                notify("Сбой сети", st.problem + (st.othervpn ? ". Переподключаю другой VPN." : ""))
+                notify("Сбой сети", st.problem + ". Переподключите VPN.", .network)
             }
+            if st.problem.isEmpty && !prevProblem.isEmpty { clear(.network) }
             if st.verdict == "deny" && prevVerdict != "deny" {
-                notify("Выход Happ в \(st.country)", "Claude и ChatGPT заблокированы, пока выход не сменится.")
+                notify("Выход Happ в \(st.country)", "Claude и ChatGPT заблокированы, пока выход не сменится.", .denied)
             }
+            if st.verdict != "deny" && prevVerdict == "deny" { clear(.denied) }
             if st.happ_if.isEmpty {
                 if happDownSince == nil { happDownSince = Date() }
                 if !happDownNotified, let t = happDownSince, Date().timeIntervalSince(t) >= HAPP_DOWN_NOTIFY_AFTER {
-                    notify("Happ не подключён", "Claude и ChatGPT заблокированы, пока Happ не вернётся.")
+                    notify("Happ не подключён", "Claude и ChatGPT заблокированы, пока Happ не вернётся.", .happDown)
                     happDownNotified = true
                 }
-            } else { happDownSince = nil; happDownNotified = false }
+            } else {
+                if happDownNotified { clear(.happDown) }
+                happDownSince = nil; happDownNotified = false
+            }
             prevProblem = st.problem
             prevVerdict = st.verdict
         }
@@ -184,19 +250,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let st = status {
             if !st.country.isEmpty { m.addItem(info("Выход: \(st.country) · \(st.egress_ip)")) }
             m.addItem(info(st.happ_if.isEmpty ? "Happ: не подключён"
-                                              : "Happ: подключён (\(st.happ_if))" + (st.primary_if == st.happ_if ? ", основной" : ", НЕ основной")))
+                                              : "Happ: подключён (\(st.happ_if))"))
+            if !st.primary_if.isEmpty && st.problem.isEmpty && st.primary_if != st.happ_if {
+                m.addItem(info("Обычный трафик: через \(st.primary_if), не через Happ"))
+            }
             m.addItem(info("Claude: " + via(st.claude_via, st.happ_if)))
             m.addItem(info("ChatGPT: " + openaiLine(st)))
             if let n = st.openai6_open, n > 0 { m.addItem(info("ChatGPT: не закрыто IPv6-адресов: \(n)")) }
-            m.addItem(info("Другой VPN: " + (st.othervpn ? "подключён" : "не запущен")))
-            if st.last_fix > 0 { m.addItem(info("Последнее автоисправление сети: " + hhmm(st.last_fix))) }
         } else {
             m.addItem(info("Нет свежего состояния от службы (\(STATUS_PATH))"))
         }
 
         m.addItem(.separator())
         m.addItem(action("Проверить сейчас", #selector(checkNow), enabled: status != nil))
-        m.addItem(action("Переподключить другой VPN", #selector(reconnectOtherVPN)))
+        if let st = status, st.happ_if.isEmpty || st.verdict == "deny" { m.addItem(action("Открыть Happ", #selector(openHapp))) }
+        if let st = status, !st.problem.isEmpty { m.addItem(action("Открыть настройки сети", #selector(openNetwork))) }
         m.addItem(action("Открыть журнал", #selector(openLog)))
 
         let events = NSMenuItem(title: "Последние события", action: nil, keyEquivalent: "")
@@ -251,27 +319,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc func reconnectOtherVPN() {
-        let script = """
-        tell application "OtherVPN"
-            set names to {}
-            repeat with c in connections
-                if state of c is "Connected" then set end of names to (name of c as text)
-            end repeat
-            repeat with n in names
-                disconnect (contents of n)
-            end repeat
-            delay 4
-            repeat with n in names
-                connect (contents of n)
-            end repeat
-        end tell
-        set AppleScript's text item delimiters to ", "
-        return names as text
-        """
-        let r = runAppleScript(script)
-        notify("Другой VPN", r.ok ? (r.result.isEmpty ? "Нет подключённых соединений другой VPN" : "Переподключено: \(r.result)")
-                                   : "Не получилось: \(r.result)")
+    @objc func openHapp() {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: HAPP_BUNDLE) else {
+            notify("AI Route Guard", "Приложение Happ не найдено."); return
+        }
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    @objc func openNetwork() {
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Network-Settings.extension")!)
     }
 
     @objc func openLog() {
