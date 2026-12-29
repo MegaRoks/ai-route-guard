@@ -24,9 +24,13 @@ struct Status: Decodable {
     let claude_via: String
     let openai_total: Int
     let openai_via_happ: Int
+    let openai6_open: Int?   // незакрытые IPv6-адреса; служба старой версии поле не пишет
     let problem: String
     let last_fix: Int
     let fix_tries: Int
+
+    var claudeOK: Bool { !happ_if.isEmpty && claude_via == happ_if }
+    var openaiOK: Bool { openai_total > 0 && openai_via_happ == openai_total && (openai6_open ?? 0) == 0 }
 }
 
 enum Level { case ok, blocked, alert, noService }
@@ -42,7 +46,7 @@ func readStatus() -> Status? {
 func level(_ st: Status?) -> Level {
     guard let st = st else { return .noService }
     if !st.problem.isEmpty || st.verdict == "deny" { return .alert }
-    if st.happ_if.isEmpty || st.verdict != "ok" || st.claude_via != st.happ_if { return .blocked }
+    if st.happ_if.isEmpty || st.verdict != "ok" || !st.claudeOK || !st.openaiOK { return .blocked }
     return .ok
 }
 
@@ -121,7 +125,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch lv {
         case .ok: return "Claude и ChatGPT идут через Happ"
         case .alert: return st.problem.isEmpty ? "Выход Happ в запрещённой стране — ИИ заблокирован" : "Сбой сети: " + st.problem
-        case .blocked: return st.happ_if.isEmpty ? "Happ не подключён — ИИ заблокирован" : "Проверяю выход Happ — ИИ пока заблокирован"
+        case .blocked:
+            if st.happ_if.isEmpty { return "Happ не подключён — ИИ заблокирован" }
+            if st.verdict != "ok" { return "Проверяю выход Happ — ИИ пока заблокирован" }
+            if !st.claudeOK { return "Claude не идёт через Happ" }
+            return "Claude идёт через Happ, ChatGPT — не полностью"
         case .noService: return ""
         }
     }
@@ -178,9 +186,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             m.addItem(info(st.happ_if.isEmpty ? "Happ: не подключён"
                                               : "Happ: подключён (\(st.happ_if))" + (st.primary_if == st.happ_if ? ", основной" : ", НЕ основной")))
             m.addItem(info("Claude: " + via(st.claude_via, st.happ_if)))
-            m.addItem(info("ChatGPT: " + (st.openai_via_happ > 0 && !st.happ_if.isEmpty
-                                          ? "через Happ · \(st.openai_via_happ) из \(st.openai_total) адресов"
-                                          : "заблокирован · \(st.openai_total) адресов под защитой")))
+            m.addItem(info("ChatGPT: " + openaiLine(st)))
+            if let n = st.openai6_open, n > 0 { m.addItem(info("ChatGPT: не закрыто IPv6-адресов: \(n)")) }
             m.addItem(info("Другой VPN: " + (st.othervpn ? "подключён" : "не запущен")))
             if st.last_fix > 0 { m.addItem(info("Последнее автоисправление сети: " + hhmm(st.last_fix))) }
         } else {
@@ -209,6 +216,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         m.addItem(login)
         m.addItem(.separator())
         m.addItem(action("Выйти", #selector(quit)))
+    }
+
+    func openaiLine(_ st: Status) -> String {
+        if st.openai_total == 0 { return "адреса ещё не известны, маршрутов нет" }
+        if st.openai_via_happ > 0 && !st.happ_if.isEmpty { return "через Happ · \(st.openai_via_happ) из \(st.openai_total) адресов" }
+        return "заблокирован · \(st.openai_total) адресов под защитой"
     }
 
     func via(_ v: String, _ happ: String) -> String {

@@ -11,6 +11,7 @@
 # ChatGPT/OpenAI живут на общих адресах Cloudflare, поэтому для них маршруты по доменам:
 # служба раз в RESOLVE_EVERY секунд узнаёт адреса доменов из OPENAI_DOMAINS и для каждого
 # ставит пару /31 -> blackhole (всегда) и два /32 -> utun Happ (пока Happ подключён и проверен).
+# IPv6-адреса этих доменов просто закрываются: /128 -> blackhole (IPv6 у Happ нет), список в STATE6.
 # Адреса помнятся в STATE и снимаются через IP_TTL после того, как DNS перестал их называть.
 # Новый адрес, который приложение узнало раньше службы, до 30 с может идти по старому
 # маршруту (другой VPN), но не напрямую: под ним уже стоит маршрут другого VPN или blackhole.
@@ -28,6 +29,7 @@ CHECK_URL="https://claude.ai/cdn-cgi/trace"
 POLL=2                              # как часто смотреть на туннель, с
 CHECK_OK=60                         # как часто перепроверять выход, когда всё хорошо, с
 CHECK_BAD=10                        # как часто пробовать снова, пока проверка не прошла, с
+CHECK_FAILS=3                       # после стольких неудачных проверок подряд прежний «ok» больше не действует
 
 # netstat-имя|CIDR для route
 BLACKHOLE="160.79.104/24|160.79.104.0/24 160.79.105/24|160.79.105.0/24"
@@ -40,21 +42,34 @@ OPENAI_DOMAINS="chatgpt.com chat.openai.com ab.chatgpt.com ws.chatgpt.com androi
 RESOLVE_EVERY=30                    # как часто узнавать адреса доменов, с
 IP_TTL=86400                        # сколько помнить адрес после того, как DNS перестал его называть, с
 STATE="${STATE:-/var/db/ai-route-guard.ips}"   # строки "ip время_последнего_появления"
+STATE6="${STATE6:-${STATE}6}"                  # то же для IPv6
 
 # Для приложения в строке меню
 STATUS_FILE="${STATUS_FILE:-/var/run/ai-route-guard/status.json}"   # пишет только root, читают все
 TRIGGER="${TRIGGER:-/Library/Application Support/ai-route-guard/check-now}"  # приложение создаёт - служба проверяет сразу
 APP_PROCESS="AIRouteGuard"
-VERSION="2026.11.20"
+VERSION="2026.12.29"                # отсюда же версию берёт app/build.sh
+
+LOG_FILE="/var/log/ai-route-guard.log"   # тот же путь, что в plist
+LOG_MAX=1048576                     # больше - журнал уходит в .1, начинается новый, байт
 
 DRY_RUN="${DRY_RUN:-0}"
 BH6_FAILED=""
 CUR_PROBLEM=""; pif=""; egress_country=""; egress_ip=""
-EXPIRED=""
+EXPIRED=""; EXPIRED6=""; OPEN6=0; OPEN6_LOGGED=0
 MODE="${1:-}"
 ONCE=0; [ "$MODE" = "--once" ] && ONCE=1
 
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*"; }
+
+# launchd держит журнал открытым, поэтому после переименования служба сама переходит на новый файл.
+rotate_log() {
+  [ "$DRY_RUN" = 0 ] && [ -z "$MODE" ] && [ ! -t 1 ] || return 0
+  [ "$(stat -f %z "$LOG_FILE" 2>/dev/null || echo 0)" -gt "$LOG_MAX" ] || return 0
+  mv -f "$LOG_FILE" "$LOG_FILE.1" && exec >> "$LOG_FILE" 2>&1
+  log "журнал начат заново, прежний - $LOG_FILE.1"
+}
+
 R() { if [ "$DRY_RUN" = 1 ]; then echo "  [dry-run] route $*"; else route -q -n "$@" >/dev/null 2>&1; fi; }
 
 happ_uuid() {
@@ -128,18 +143,31 @@ denied() { case " $DENY_COUNTRIES " in *" $1 "*) return 0 ;; esac; return 1; }
 
 # --- ChatGPT / OpenAI: маршруты по доменам ---
 
-# Обновляет STATE адресами доменов; адреса старше IP_TTL попадают в EXPIRED.
+# Обновляет STATE и STATE6 адресами доменов; адреса старше IP_TTL попадают в EXPIRED и EXPIRED6.
 refresh_ips() { # $1 = сейчас
-  local fresh merged
-  fresh=$(for d in $OPENAI_DOMAINS; do dscacheutil -q host -a name "$d" 2>/dev/null; done |
-    awk '$1 == "ip_address:" && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { print $2 }' | sort -u)
-  [ -n "$fresh" ] || return 0   # DNS не ответил - оставляем прежний список
-  merged=$( { [ -f "$STATE" ] && cat "$STATE"; printf '%s\n' "$fresh" | awk -v t="$1" '{ print $1, t }'; } |
+  local answers
+  answers=$(for d in $OPENAI_DOMAINS; do dscacheutil -q host -a name "$d" 2>/dev/null; done)
+  merge_ips "$1" "$STATE" "$(printf '%s\n' "$answers" |
+    awk '$1 == "ip_address:" && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { print $2 }' | sort -u)"
+  EXPIRED=$GONE
+  # ::ffff:a.b.c.d - это IPv4 в записи IPv6, его закрывают маршруты IPv4
+  merge_ips "$1" "$STATE6" "$(printf '%s\n' "$answers" |
+    awk '$1 == "ipv6_address:" && $2 ~ /^[23][0-9a-f]*:[0-9a-f:]+$/ { print $2 }' | sort -u)"
+  EXPIRED6=$GONE
+}
+
+# Дописывает адреса в файл списка и убирает устаревшие; их печатает в переменную GONE.
+merge_ips() { # $1 = сейчас, $2 = файл, $3 = адреса из DNS
+  local merged
+  GONE=""
+  [ -n "$3" ] || return 0   # DNS не ответил - оставляем прежний список
+  merged=$( { [ -f "$2" ] && cat "$2"; printf '%s\n' "$3" | awk -v t="$1" '{ print $1, t }'; } |
     awk -v now="$1" -v ttl="$IP_TTL" 'NF >= 2 { if ($2 > last[$1]) last[$1] = $2 }
       END { for (ip in last) print ip, last[ip], (now - last[ip] > ttl ? "x" : "") }')
-  EXPIRED=$(printf '%s\n' "$merged" | awk '$3 == "x" { print $1 }')
-  printf '%s\n' "$merged" | awk '$3 != "x" { print $1, $2 }' | sort > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
-  [ -n "$EXPIRED" ] && log "ChatGPT: снимаю устаревшие адреса: $(echo $EXPIRED)"
+  GONE=$(printf '%s\n' "$merged" | awk '$3 == "x" { print $1 }')
+  printf '%s\n' "$merged" | awk '$3 != "x" { print $1, $2 }' | sort > "$2.tmp" && mv "$2.tmp" "$2"
+  [ -n "$GONE" ] && log "ChatGPT: снимаю устаревшие адреса: $(echo $GONE)"
+  return 0
 }
 
 # Печатает команды route, которые приводят маршруты OpenAI к нужному виду.
@@ -156,7 +184,7 @@ openai_plan() {
     function drop(b,   n, i, ips, h) {
       n = nsname(b, 31); if (n in rif) print "delete -net " b "/31"
       ips[1] = b; ips[2] = next1(b)
-      for (i = 1; i <= 2; i++) { h = nsname(ips[i], 32); if (ifc != "" && cur(h) == ifc) print "delete -net " ips[i] "/32" }
+      for (i = 1; i <= 2; i++) { h = nsname(ips[i], 32); if (h in rif) print "delete -net " ips[i] "/32" }
     }
     $1 == "R" { if ($4 !~ /I/) { rif[$2] = $5; rfl[$2] = $4 }; next }
     $1 == "S" { want[base($2)] = 1; next }
@@ -170,7 +198,8 @@ openai_plan() {
         for (i = 1; i <= 2; i++) {
           h = nsname(ips[i], 32)
           if (ok == 1) { if (cur(h) != ifc) { if (h in rif) print "delete -net " ips[i] "/32"; print "add -net " ips[i] "/32 -interface " ifc } }
-          else if (ifc != "" && cur(h) == ifc) print "delete -net " ips[i] "/32"
+          # нельзя в Happ - снимаем /32 на любой интерфейс, даже если Happ уже не называет свой
+          else if (h in rif) print "delete -net " ips[i] "/32"
         }
       }
       for (b in gone) if (!(b in want)) drop(b)
@@ -187,6 +216,48 @@ sync_openai() { # $1 = utun Happ или пусто, $2 = 1 если можно �
   dels=$(printf '%s\n' "$plan" | grep -c '^delete .*/32')
   if [ "$adds" -gt 0 ]; then log "ChatGPT -> $1 (Happ): $adds адресов"
   elif [ "$dels" -gt 0 ]; then log "ChatGPT заблокирован: сняты $dels маршрутов на Happ"; fi
+  [ "$DRY_RUN" = 1 ] || ROUTES=$(netstat -rn -f inet 2>/dev/null)   # write_status считает уже новые маршруты
+}
+
+# Печатает команды route для IPv6-адресов OpenAI: каждый известный адрес -> blackhole.
+openai6_plan() { # $1 = таблица маршрутов IPv6, $2 = 1 - снять всё (cleanup)
+  { printf '%s\n' "$1" | sed 's/^/R /'
+    [ -f "$STATE6" ] && awk '{ print "S", $1 }' "$STATE6"
+    printf '%s\n' "$EXPIRED6" | awk 'NF { print "E", $1 }'
+  } | awk -v wipe="${2:-0}" '
+    $1 == "R" { sub(/\/128$/, "", $2); if ($4 !~ /I/) rfl[$2] = $4; next }
+    $1 == "S" { want[$2] = 1; next }
+    $1 == "E" { gone[$2] = 1; next }
+    END {
+      for (a in want) {
+        has = (a in rfl); bh = has && rfl[a] ~ /B/
+        if (wipe == 1) { if (bh) print "delete -inet6 -host " a; continue }
+        if (bh) continue
+        if (has) print "delete -inet6 -host " a
+        print "add -inet6 -host " a " ::1 -blackhole"
+      }
+      for (a in gone) if (!(a in want) && (a in rfl) && rfl[a] ~ /B/) print "delete -inet6 -host " a
+    }'
+}
+
+# OPEN6 - сколько IPv6-адресов закрыть не удалось; попытки повторяются, в журнал - только изменения.
+sync_openai6() { # $1 = 1 - снять всё
+  local plan adds cmd
+  OPEN6=0
+  plan=$(openai6_plan "$(netstat -rn -f inet6 2>/dev/null)" "${1:-0}")
+  EXPIRED6=""
+  if [ -n "$plan" ]; then
+    adds=0
+    while read -r cmd; do
+      if R $cmd; then case "$cmd" in add*) adds=$((adds + 1)) ;; esac
+      else case "$cmd" in add*) OPEN6=$((OPEN6 + 1)) ;; esac; fi
+    done <<< "$plan"
+    [ "$adds" -gt 0 ] && log "ChatGPT: закрыто IPv6-адресов: $adds"
+  fi
+  if [ "$OPEN6" != "$OPEN6_LOGGED" ]; then
+    [ "$OPEN6" -gt 0 ] && log "ОШИБКА: не удалось закрыть IPv6-адресов ChatGPT: $OPEN6, пробую дальше"
+    OPEN6_LOGGED=$OPEN6
+  fi
 }
 
 # --- Сторож основного интерфейса ---
@@ -282,9 +353,9 @@ write_status() { # $1 = сейчас, $2 = utun Happ или пусто
   fi
   dir=$(dirname "$STATUS_FILE"); [ -d "$dir" ] || mkdir -p -m 755 "$dir"
   tmp="$STATUS_FILE.tmp"
-  printf '{"version":"%s","ts":%s,"happ_if":"%s","verdict":"%s","country":"%s","egress_ip":"%s","primary_if":"%s","othervpn":%s,"claude_via":"%s","openai_total":%s,"openai_via_happ":%s,"problem":"%s","last_fix":%s,"fix_tries":%s}\n' \
+  printf '{"version":"%s","ts":%s,"happ_if":"%s","verdict":"%s","country":"%s","egress_ip":"%s","primary_if":"%s","othervpn":%s,"claude_via":"%s","openai_total":%s,"openai_via_happ":%s,"openai6_open":%s,"problem":"%s","last_fix":%s,"fix_tries":%s}\n' \
     "$VERSION" "$1" "$2" "$verdict" "$egress_country" "$egress_ip" "$pif" "$(othervpn_running && echo true || echo false)" \
-    "$claude_via" "$total" "$via" "$CUR_PROBLEM" "$last_reconnect" "$reconnect_tries" > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$STATUS_FILE"
+    "$claude_via" "$total" "$via" "$OPEN6" "$CUR_PROBLEM" "$last_reconnect" "$reconnect_tries" > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$STATUS_FILE"
 }
 
 if [ "$MODE" = "--test-reconnect" ]; then   # sudo ai-route-guard --test-reconnect
@@ -296,7 +367,8 @@ fi
 if [ "$MODE" = "--cleanup" ]; then
   ROUTES=$(netstat -rn -f inet 2>/dev/null)
   sync_openai "$(happ_if)" 0 1
-  rm -f "$STATE"
+  sync_openai6 1
+  rm -f "$STATE" "$STATE6"
   log "маршруты ChatGPT сняты"
   exit 0
 fi
@@ -304,6 +376,7 @@ fi
 prev_if="-"
 verdict="unknown"   # unknown | ok | deny
 last_check=0
+check_fails=0         # неудачных проверок выхода подряд
 last_resolve=0
 log "старт (DENY=$DENY_COUNTRIES, DRY_RUN=$DRY_RUN)"
 
@@ -321,16 +394,24 @@ while :; do
     log "туннель Happ: ${ifc:-нет}"
     # Маршруты на исчезнувший туннель ядро уже удалило само, остался blackhole.
     [ -z "$ifc" ] && [ -n "$prev_if" ] && [ "$prev_if" != "-" ] && log "Claude и ChatGPT заблокированы: Happ не подключён"
-    verdict="unknown"; last_check=0
+    verdict="unknown"; last_check=0; check_fails=0
   fi
 
   if [ -n "$ifc" ]; then
-    every=$CHECK_BAD; [ "$verdict" = ok ] && every=$CHECK_OK
+    every=$CHECK_BAD; [ "$verdict" = ok ] && [ "$check_fails" = 0 ] && every=$CHECK_OK
     if [ $((now - last_check)) -ge "$every" ]; then
       last_check=$now
       e=$(egress_info "$ifc"); c=${e%% *}; [ -n "$e" ] && egress_ip=${e#* }
       if [ -z "$c" ]; then
-        [ "$verdict" = ok ] || log "проверка выхода не удалась, Claude пока заблокирован"
+        # Одиночный сбой прощаем. Потом «ok» снимаем; «deny» остаётся, он и так блокирует.
+        check_fails=$((check_fails + 1))
+        if [ "$verdict" = ok ] && [ "$check_fails" -ge "$CHECK_FAILS" ]; then
+          verdict="unknown"; egress_country=""; egress_ip=""
+          log "ВНИМАНИЕ: выход Happ не удалось проверить $check_fails раз подряд, блокирую Claude и ChatGPT"
+        elif [ "$check_fails" = 1 ]; then
+          if [ "$verdict" = ok ]; then log "проверка выхода не удалась, повторю через $CHECK_BAD с"
+          else log "проверка выхода не удалась, Claude и ChatGPT пока заблокированы"; fi
+        fi
       elif denied "$c"; then
         [ "$verdict" = deny ] || log "ВНИМАНИЕ: через Happ claude.ai видит страну $c"
         verdict="deny"
@@ -338,16 +419,17 @@ while :; do
         [ "$verdict" = ok ] || log "выход Happ: $c"
         verdict="ok"
       fi
-      [ -n "$c" ] && egress_country=$c
+      [ -n "$c" ] && { egress_country=$c; check_fails=0; }
     fi
     if [ "$verdict" = ok ]; then ensure_tunnel "$ifc"; else remove_tunnel "выход Happ не подтверждён ($verdict)"; fi
   else
     remove_tunnel "Happ не подключён"
   fi
 
-  if [ $((now - last_resolve)) -ge "$RESOLVE_EVERY" ]; then refresh_ips "$now"; last_resolve=$now; fi
+  if [ $((now - last_resolve)) -ge "$RESOLVE_EVERY" ]; then rotate_log; refresh_ips "$now"; last_resolve=$now; fi
   ok=0; [ -n "$ifc" ] && [ "$verdict" = ok ] && ok=1
   sync_openai "$ifc" "$ok"
+  sync_openai6
   check_primary "$now" "$ifc"
   [ -n "$ifc" ] || { egress_country=""; egress_ip=""; }
   write_status "$now" "$ifc"

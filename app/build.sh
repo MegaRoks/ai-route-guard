@@ -1,11 +1,13 @@
 #!/bin/bash
 # Сборка «AI Route Guard.app» без Xcode (нужны только Command Line Tools) и локальная подпись.
 #   ./app/build.sh            - собрать в app/build/
-#   ./app/build.sh install    - собрать и положить в ~/Applications
+#   ./app/build.sh install    - собрать и положить в /Applications (нет прав на запись - в ~/Applications)
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$here")
 out="$here/build/AI Route Guard.app"
+version=$(sed -n 's/^VERSION="\([0-9.]*\)".*/\1/p' "$root/guard.sh")   # версия одна на службу и приложение
+[ -n "$version" ] || { echo "В guard.sh не найдена VERSION" >&2; exit 1; }
 
 rm -rf "$out"
 mkdir -p "$out/Contents/MacOS" "$out/Contents/Resources"
@@ -21,7 +23,7 @@ mkdir -p "$icondir"
 swift "$here/icon.swift" "$icondir" >/dev/null
 iconutil -c icns "$icondir/AppIcon.iconset" -o "$out/Contents/Resources/AppIcon.icns"
 
-cat > "$out/Contents/Info.plist" <<'PLIST'
+cat > "$out/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -32,7 +34,7 @@ cat > "$out/Contents/Info.plist" <<'PLIST'
   <key>CFBundleExecutable</key><string>AIRouteGuard</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>2026.11.20</string>
+  <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>

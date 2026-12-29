@@ -15,6 +15,10 @@ echo "== ChatGPT: адресов под защитой, маршрутов /32 �
 [ -f /var/db/ai-route-guard.ips ] && netstat -rn -f inet | awk '
   NR == FNR { s = $1; while (s ~ /\.0$/ && s ~ /\..*\./) sub(/\.0$/, "", s); w[s "/32"] = 1; next }
   $1 in w && $3 !~ /I/ { c[$4]++ } END { for (k in c) print "  " k ": " c[k] }' /var/db/ai-route-guard.ips -
+echo "== ChatGPT, IPv6: адресов под защитой, из них закрыто"
+[ -f /var/db/ai-route-guard.ips6 ] && netstat -rn -f inet6 | awk '
+  NR == FNR { w[$1] = 1; n++; next }
+  { sub(/\/128$/, "", $1) } ($1 in w) && $3 ~ /B/ { c++ } END { print n + 0 ", " c + 0 }' /var/db/ai-route-guard.ips6 -
 echo "== что видит chatgpt.com и api.openai.com"
 for u in chatgpt.com api.openai.com; do printf '%s: ' "$u"; curl -s -m 8 "https://$u/cdn-cgi/trace" | awk -F= '$1 == "ip" || $1 == "loc" { printf "%s ", $0 } END { print "" }'; done
 echo "== журнал"
