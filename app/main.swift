@@ -36,7 +36,7 @@ struct Status: Decodable {
 // Уведомление о состоянии: у каждого вида одна запись в Центре уведомлений и кнопки под ситуацию.
 // Первая кнопка срабатывает и при нажатии на само уведомление.
 enum Note: String, CaseIterable {
-    case happDown, denied, network, service, test
+    case happDown, denied, network, service, test, access
 
     var buttons: [NoteButton] {
         switch self {
@@ -44,12 +44,13 @@ enum Note: String, CaseIterable {
         case .denied: return [.openHapp, .checkNow]
         case .network: return [.openNetwork]
         case .service: return [.openLog]
+        case .access: return [.allowNotes]
         }
     }
 }
 
 enum NoteButton: String {
-    case openHapp, checkNow, openNetwork, openLog
+    case openHapp, checkNow, openNetwork, openLog, allowNotes
 
     var title: String {
         switch self {
@@ -57,6 +58,7 @@ enum NoteButton: String {
         case .checkNow: return "Проверить снова"
         case .openNetwork: return "Настройки сети"
         case .openLog: return "Открыть журнал"
+        case .allowNotes: return "Включить уведомления"
         }
     }
 }
@@ -119,7 +121,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                                    actions: note.buttons.map { UNNotificationAction(identifier: $0.rawValue, title: $0.title) },
                                    intentIdentifiers: [])
         }))
-        center.requestAuthorization(options: [.alert, .sound]) { _, _ in }   // отказ не страшен: покажем своё окошко
+        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            // Если уведомления выключены, macOS отказывает молча, без запроса - просим включить сами
+            DispatchQueue.main.async {
+                self.settings.systemNotes = granted
+                if !granted && notesEnabled() { self.askForAccess() }
+            }
+        }
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.refresh() }
     }
@@ -186,6 +194,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
     }
 
+    func askForAccess() {
+        panels.show(id: Note.access.rawValue, title: "Включите уведомления",
+                    text: "macOS не разрешает приложению уведомления. Без них о блокировке ИИ сообщит только окошко вроде этого.",
+                    buttons: Note.access.buttons, autoClose: 60) { [weak self] in self?.press($0) }
+    }
+
+    func checkAccess() {
+        UNUserNotificationCenter.current().getNotificationSettings { s in
+            let ok = s.authorizationStatus == .authorized && s.alertSetting == .enabled
+            DispatchQueue.main.async {
+                if self.settings.systemNotes != ok { self.settings.systemNotes = ok }
+                if ok { self.panels.close(Note.access.rawValue) }
+            }
+        }
+    }
+
     // Окошко о проблеме висит, пока она не уйдёт или его не закроют; остальные закрываются сами.
     func showPanel(_ id: String, _ title: String, _ body: String, _ note: Note?) {
         let lasting = note != nil && note != .test
@@ -222,6 +246,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         case .checkNow: checkNow()
         case .openNetwork: openNetwork()
         case .openLog: openLog()
+        case .allowNotes: openNotificationSettings()
         }
     }
 
@@ -289,6 +314,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
 
         m.addItem(.separator())
+        checkAccess()   // ответ придёт позже, пункт ниже опирается на прошлую проверку
+        if !settings.systemNotes && notesEnabled() { m.addItem(action("Включить уведомления…", #selector(openNotificationSettings))) }
         m.addItem(action("Настройки…", #selector(openSettings)))
         m.addItem(action("Выйти", #selector(quit)))
     }
@@ -351,10 +378,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         settings.running = status != nil
         settings.login = FileManager.default.fileExists(atPath: LOGIN_AGENT)
         settings.log = lastLogLines(6)
-        UNUserNotificationCenter.current().getNotificationSettings { s in
-            let ok = s.authorizationStatus == .authorized && s.alertSetting == .enabled
-            DispatchQueue.main.async { self.settings.systemNotes = ok }
-        }
+        checkAccess()
     }
 
     @objc func openSettings() {
@@ -373,8 +397,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     func testNote() { notify("Пробное уведомление", "Так приложение сообщит о блокировке или сбое.", .test) }
 
-    func openNotificationSettings() {
-        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension")!)
+    @objc func openNotificationSettings() {
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=\(Bundle.main.bundleIdentifier ?? "")")!)
     }
 
     @objc func openLog() {

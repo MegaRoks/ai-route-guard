@@ -32,14 +32,14 @@ struct SettingsView: View {
             }
             Section("Уведомления") {
                 Toggle("Сообщать о блокировке и сбоях", isOn: $model.notes)
-                LabeledContent("Вид", value: model.systemNotes ? "системные уведомления" : "окошко приложения")
+                LabeledContent("Разрешение macOS", value: model.systemNotes ? "есть" : "нет")
                 if !model.systemNotes {
-                    Text("macOS не разрешает приложению системные уведомления, поэтому оно показывает своё окошко.")
+                    Text("Пока разрешения нет, приложение показывает своё окошко в углу экрана.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 HStack {
                     Button("Показать пробное") { app.testNote() }
-                    Button("Настройки уведомлений macOS…") { app.openNotificationSettings() }
+                    Button(model.systemNotes ? "Настройки уведомлений macOS…" : "Включить уведомления…") { app.openNotificationSettings() }
                 }
             }
             Section("Служба") {
