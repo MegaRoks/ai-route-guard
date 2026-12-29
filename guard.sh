@@ -25,7 +25,9 @@ export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 
 HAPP_BUNDLE="su.ffg.happ"          # по нему ищем сервис Happ в scutil --nc list
 DENY_COUNTRIES="RU"                 # выход Happ в этих странах = блокировать Claude
-CHECK_URL="https://claude.ai/cdn-cgi/trace"
+CHECK_HOST="claude.ai"              # по его /cdn-cgi/trace узнаём страну и адрес выхода
+BYPASS_HOSTS="claude.ai chatgpt.com" # по ним проверяем, не идёт ли ИИ в обход маршрутов
+BYPASS_EVERY=60                     # как часто это проверять, с
 POLL=2                              # как часто смотреть на туннель, с
 CHECK_OK=60                         # как часто перепроверять выход, когда всё хорошо, с
 CHECK_BAD=10                        # как часто пробовать снова, пока проверка не прошла, с
@@ -132,12 +134,17 @@ remove_tunnel() { # $1 = причина
   [ "$changed" = 1 ] && log "Claude заблокирован: $1"
 }
 
-# "страна ip", которые claude.ai видит при запросе через туннель (curl привязан к интерфейсу,
-# поэтому работает и когда маршруты сняты). Пусто - не удалось проверить.
-egress_info() {
-  curl -s -m 8 --interface "$1" "$CHECK_URL" 2>/dev/null |
-    awk -F= '$1 == "loc" { l = $2 } $1 == "ip" { i = $2 } END { if (l != "") print l, i }'
+# "страна ip", которые видит сайт. Пусто - не ответил. Ответ приходит из сети и попадает в журнал,
+# JSON и уведомление, поэтому берём только то, что похоже на страну и адрес.
+probe() { # $1 = сайт, $2 = сколько ждать, с; остальное - параметры curl
+  local host=$1 t=$2; shift 2
+  curl -s -m "$t" "$@" "https://$host/cdn-cgi/trace" 2>/dev/null |
+    awk -F= '$1 == "loc" && $2 ~ /^[A-Z0-9][A-Z0-9]$/ { l = $2 } $1 == "ip" && $2 ~ /^[0-9a-f.:]+$/ { i = $2 }
+      END { if (l != "" && i != "") print l, i }'
 }
+
+# Выход Happ. curl привязан к интерфейсу, поэтому работает и когда маршруты сняты.
+egress_info() { probe "$CHECK_HOST" 8 --interface "$1"; }
 
 denied() { case " $DENY_COUNTRIES " in *" $1 "*) return 0 ;; esac; return 1; }
 
@@ -260,6 +267,88 @@ sync_openai6() { # $1 = 1 - снять всё
   fi
 }
 
+# --- Чужие узкие маршруты ---
+# Другой VPN может добавить маршрут уже наших, и тогда выиграет он. Такие маршруты к Claude и ChatGPT снимаем.
+# Маршрут к одному адресу netstat пишет без маски: 160.79.104.10. Записи с флагом I привязаны
+# к интерфейсу и на обычный трафик не влияют, с флагом B - blackhole.
+foreign_plan() { # $1 = таблица IPv4, $2 = таблица IPv6, $3 = utun Happ или пусто, $4 = 1 если можно в Happ
+  { [ -f "$STATE" ] && awk '{ print "S", $1 }' "$STATE"
+    printf '%s\n' "$1" | sed 's/^/R /'; printf '%s\n' "$2" | sed 's/^/6 /'
+  } | awk -v ifc="$3" -v ok="$4" -v own6="$BLACKHOLE6" '
+    $1 == "S" { want[$2] = 1; next }
+    $4 ~ /[IB]/ || (ok == 1 && $5 == ifc) { next }
+    $1 == "6" && $2 ~ /^2607:6bc0:(:|0+:)/ && $2 != own6 {
+      print "delete -inet6 " ($2 ~ /\// ? "-net " : "-host ") $2 "|" $2 " через " $5; next }
+    $1 == "R" && $2 ~ /^[0-9]+\./ {
+      host = ($2 !~ /\//); split($2, p, "/"); n = split(p[1], o, ".")
+      if (host && n != 4) next
+      len = host ? 32 : p[2]; ip = p[1]; for (; n < 4; n++) ip = ip ".0"
+      claude = (o[1] == 160 && o[2] == 79 && (o[3] == 104 || o[3] == 105) && len > 25)
+      if (claude || (host && ip in want)) print "delete " (host ? "-host " ip : "-net " ip "/" len) "|" ip "/" len " через " $5
+    }'
+}
+
+foreign_seen=""; foreign_ts=0
+drop_foreign() { # $1 = сейчас, $2 = utun Happ или пусто, $3 = 1 если можно в Happ
+  local plan cmd list failed=0
+  plan=$(foreign_plan "$ROUTES" "$(netstat -rn -f inet6 2>/dev/null)" "$2" "$3")
+  [ -n "$plan" ] || return 0
+  while read -r cmd; do R ${cmd%%|*} || failed=$((failed + 1)); done <<< "$plan"
+  [ "$DRY_RUN" = 1 ] || ROUTES=$(netstat -rn -f inet 2>/dev/null)
+  # VPN может возвращать маршрут снова и снова: об одном и том же пишем не чаще раза в 10 минут
+  list=$(printf '%s\n' "$plan" | cut -d'|' -f2 | sort)
+  if [ "$list" != "$foreign_seen" ] || [ $(($1 - foreign_ts)) -ge 600 ]; then
+    log "снят чужой маршрут к ИИ: $(printf '%s\n' "$list" | head -3 | paste -sd, -) (всего $(printf '%s\n' "$list" | wc -l | tr -d ' '), не удалось снять: $failed)"
+    foreign_seen=$list; foreign_ts=$1
+  fi
+}
+
+# --- Обход таблицы маршрутов ---
+# Прокси и некоторые VPN перехватывают трафик раньше маршрутов. Снять это служба не может, только заметить:
+# обычный запрос к ИИ должен выходить там же, где Happ, а без Happ - не проходить совсем.
+# VPN, который перехватывает только отдельные приложения, так не увидеть: запрос делает сама служба.
+BYPASS=""; bypass_hits=0; last_bypass=0
+happ_ips=""                         # адреса выхода, которые видели через этот туннель Happ
+
+system_proxy() { # прокси из настроек macOS: браузеры и приложения ходят через него
+  scutil --proxy 2>/dev/null | awk '{ v[$1] = $3 } END {
+    if (v["HTTPSEnable"] == 1) u = "http://" v["HTTPSProxy"] ":" v["HTTPSPort"]
+    else if (v["SOCKSEnable"] == 1) u = "socks5h://" v["SOCKSProxy"] ":" v["SOCKSPort"]
+    if (u ~ /^[a-z0-9]+:\/\/[A-Za-z0-9.:-]+$/) print u }'
+}
+
+check_bypass() { # $1 = сейчас, $2 = utun Happ или пусто, $3 = 1 если можно в Happ
+  local every=$BYPASS_EVERY proxy res found="" h loc ip r
+  [ "$bypass_hits" -gt 0 ] && every=$CHECK_BAD
+  [ $(($1 - last_bypass)) -ge "$every" ] || return 0
+  last_bypass=$1
+  proxy=$(system_proxy)
+  res=$(for h in $BYPASS_HOSTS; do ( r=$(probe "$h" 5 ${proxy:+-x "$proxy"}); [ -n "$r" ] && echo "$h $r" ) & done; wait)
+  while read -r h loc ip; do
+    [ -n "$h" ] || continue
+    if [ "$3" = 1 ]; then
+      case " $egress_ip $happ_ips " in *" $ip "*) continue ;; esac
+      # У Happ может быть несколько адресов выхода: спрашиваем тот же сайт через туннель
+      r=$(probe "$h" 5 --interface "$2"); [ -n "$r" ] && happ_ips="$happ_ips ${r#* }"
+      [ "${r#* }" = "$ip" ] && continue
+    fi
+    found="$h видит $ip ($loc)"; break
+  done <<< "$res"
+
+  if [ -z "$found" ]; then
+    [ -n "$BYPASS" ] && log "ИИ больше не идёт в обход Happ"
+    BYPASS=""; bypass_hits=0
+    return 0
+  fi
+  bypass_hits=$((bypass_hits + 1))   # одному расхождению не верим, перепроверяем через CHECK_BAD
+  [ "$bypass_hits" -ge 2 ] || return 0
+  if [ -z "$BYPASS" ]; then
+    log "ВНИМАНИЕ: ИИ идёт в обход Happ: $found${proxy:+, в системе включён прокси $proxy}"
+    notify "ИИ идёт мимо Happ: $found. Отключите другой VPN или прокси."
+  fi
+  BYPASS=$found
+}
+
 # --- Сторож основного интерфейса ---
 # VPN-клиент может оставить основным интерфейс, которого уже нет: тогда интернета нет совсем.
 # Служба это замечает и сообщает, но чужие VPN и системные настройки не трогает.
@@ -312,9 +401,9 @@ write_status() { # $1 = сейчас, $2 = utun Happ или пусто
   fi
   dir=$(dirname "$STATUS_FILE"); [ -d "$dir" ] || mkdir -p -m 755 "$dir"
   tmp="$STATUS_FILE.tmp"
-  printf '{"version":"%s","ts":%s,"happ_if":"%s","verdict":"%s","country":"%s","egress_ip":"%s","primary_if":"%s","claude_via":"%s","openai_total":%s,"openai_via_happ":%s,"openai6_open":%s,"problem":"%s"}\n' \
+  printf '{"version":"%s","ts":%s,"happ_if":"%s","verdict":"%s","country":"%s","egress_ip":"%s","primary_if":"%s","claude_via":"%s","openai_total":%s,"openai_via_happ":%s,"openai6_open":%s,"problem":"%s","bypass":"%s"}\n' \
     "$VERSION" "$1" "$2" "$verdict" "$egress_country" "$egress_ip" "$pif" \
-    "$claude_via" "$total" "$via" "$OPEN6" "$CUR_PROBLEM" > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$STATUS_FILE"
+    "$claude_via" "$total" "$via" "$OPEN6" "$CUR_PROBLEM" "$BYPASS" > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$STATUS_FILE"
 }
 
 if [ "$MODE" = "--cleanup" ]; then
@@ -340,14 +429,14 @@ while :; do
   now=$(date +%s)
 
   if [ -e "$TRIGGER" ]; then   # «Проверить сейчас» из приложения; файл только удаляем, не читаем
-    rm -f "$TRIGGER"; last_check=0; last_resolve=0; log "проверка по запросу из приложения"
+    rm -f "$TRIGGER"; last_check=0; last_resolve=0; last_bypass=0; log "проверка по запросу из приложения"
   fi
 
   if [ "$ifc" != "$prev_if" ]; then
     log "туннель Happ: ${ifc:-нет}"
     # Маршруты на исчезнувший туннель ядро уже удалило само, остался blackhole.
     [ -z "$ifc" ] && [ -n "$prev_if" ] && [ "$prev_if" != "-" ] && log "Claude и ChatGPT заблокированы: Happ не подключён"
-    verdict="unknown"; last_check=0; check_fails=0
+    verdict="unknown"; last_check=0; check_fails=0; last_bypass=0; happ_ips=""
   fi
 
   if [ -n "$ifc" ]; then
@@ -383,6 +472,8 @@ while :; do
   ok=0; [ -n "$ifc" ] && [ "$verdict" = ok ] && ok=1
   sync_openai "$ifc" "$ok"
   sync_openai6
+  drop_foreign "$now" "$ifc" "$ok"
+  check_bypass "$now" "$ifc" "$ok"
   check_primary "$now"
   [ -n "$ifc" ] || { egress_country=""; egress_ip=""; }
   write_status "$now" "$ifc"

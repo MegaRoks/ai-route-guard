@@ -28,7 +28,9 @@ struct Status: Decodable {
     let openai_via_happ: Int
     let openai6_open: Int?   // незакрытые IPv6-адреса; служба старой версии поле не пишет
     let problem: String
+    let bypass: String?      // ИИ идёт в обход маршрутов; служба старой версии поле не пишет
 
+    var bypassed: Bool { !(bypass ?? "").isEmpty }
     var claudeOK: Bool { !happ_if.isEmpty && claude_via == happ_if }
     var openaiOK: Bool { openai_total > 0 && openai_via_happ == openai_total && (openai6_open ?? 0) == 0 }
 }
@@ -36,13 +38,13 @@ struct Status: Decodable {
 // Уведомление о состоянии: у каждого вида одна запись в Центре уведомлений и кнопки под ситуацию.
 // Первая кнопка срабатывает и при нажатии на само уведомление.
 enum Note: String, CaseIterable {
-    case happDown, denied, network, service, access
+    case happDown, denied, network, bypass, service, access
 
     var buttons: [NoteButton] {
         switch self {
         case .happDown: return [.openHapp]
         case .denied: return [.openHapp, .checkNow]
-        case .network: return [.openNetwork]
+        case .network, .bypass: return [.openNetwork]
         case .service: return [.openLog]
         case .access: return [.allowNotes]
         }
@@ -75,7 +77,7 @@ func readStatus() -> Status? {
 
 func level(_ st: Status?) -> Level {
     guard let st = st else { return .noService }
-    if !st.problem.isEmpty || st.verdict == "deny" { return .alert }
+    if st.bypassed || !st.problem.isEmpty || st.verdict == "deny" { return .alert }
     if st.happ_if.isEmpty || st.verdict != "ok" || !st.claudeOK || !st.openaiOK { return .blocked }
     return .ok
 }
@@ -104,6 +106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     var status: Status?
     var prevLevel: Level?
     var prevProblem = ""
+    var prevBypassed = false
     var prevVerdict = ""
     var happDownSince: Date?
     var happDownNotified = false
@@ -163,7 +166,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         guard let st = status else { return "Служба не работает — ИИ без защиты маршрутов" }
         switch lv {
         case .ok: return "Claude и ChatGPT идут через Happ"
-        case .alert: return st.problem.isEmpty ? "Выход Happ в запрещённой стране — ИИ заблокирован" : "Сбой сети: " + st.problem
+        case .alert:
+            if st.bypassed { return "ИИ идёт мимо Happ — отключите другой VPN или прокси" }
+            return st.problem.isEmpty ? "Выход Happ в запрещённой стране — ИИ заблокирован" : "Сбой сети: " + st.problem
         case .blocked:
             if st.happ_if.isEmpty { return "Happ не подключён — ИИ заблокирован" }
             if st.verdict != "ok" { return "Проверяю выход Happ — ИИ пока заблокирован" }
@@ -261,6 +266,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                 notify("Сбой сети", st.problem + ". Переподключите VPN.", .network)
             }
             if st.problem.isEmpty && !prevProblem.isEmpty { clear(.network) }
+            if st.bypassed && !prevBypassed {
+                notify("ИИ идёт мимо Happ", "\(st.bypass ?? ""). Отключите другой VPN или прокси.", .bypass)
+            }
+            if !st.bypassed && prevBypassed { clear(.bypass) }
+            prevBypassed = st.bypassed
             if st.verdict == "deny" && prevVerdict != "deny" {
                 notify("Выход Happ в \(st.country)", "Claude и ChatGPT заблокированы, пока выход не сменится.", .denied)
             }
@@ -295,6 +305,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             if !st.primary_if.isEmpty && st.problem.isEmpty && st.primary_if != st.happ_if {
                 m.addItem(info("Обычный трафик: через \(st.primary_if), не через Happ"))
             }
+            if let b = st.bypass, !b.isEmpty { m.addItem(info("В обход Happ: " + b)) }
             m.addItem(info("Claude: " + via(st.claude_via, st.happ_if)))
             m.addItem(info("ChatGPT: " + openaiLine(st)))
             if let n = st.openai6_open, n > 0 { m.addItem(info("ChatGPT: не закрыто IPv6-адресов: \(n)")) }
@@ -305,7 +316,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         m.addItem(.separator())
         m.addItem(action("Проверить сейчас", #selector(checkNow), enabled: status != nil))
         if let st = status, st.happ_if.isEmpty || st.verdict == "deny" { m.addItem(action("Открыть Happ", #selector(openHapp))) }
-        if let st = status, !st.problem.isEmpty { m.addItem(action("Открыть настройки сети", #selector(openNetwork))) }
+        if let st = status, st.bypassed || !st.problem.isEmpty { m.addItem(action("Открыть настройки сети", #selector(openNetwork))) }
         // Службу пора поставить или обновить - пункт прямо в меню; остальное в настройках
         switch serviceState() {
         case .missing: m.addItem(action("Установить службу…", #selector(installService)))
