@@ -12,6 +12,7 @@ final class SettingsModel: ObservableObject {
     @Published var running = false
     @Published var login = false
     @Published var systemNotes = false     // разрешены ли системные уведомления
+    @Published var serviceVersion = ""
     @Published var log: [String] = []
     @Published var notes = notesEnabled() {
         didSet { UserDefaults.standard.set(notes, forKey: NOTES_KEY) }
@@ -21,25 +22,43 @@ final class SettingsModel: ObservableObject {
 let NOTES_KEY = "notifications"
 func notesEnabled() -> Bool { UserDefaults.standard.object(forKey: NOTES_KEY) as? Bool ?? true }
 
-struct SettingsView: View {
+// Окно с вкладками в шапке, как в настройках обычных приложений macOS.
+func makeSettingsWindow(_ model: SettingsModel, _ app: AppDelegate) -> NSWindow {
+    let tabs = NSTabViewController()
+    tabs.tabStyle = .toolbar
+    func add<V: View>(_ title: String, _ symbol: String, _ view: V) {
+        let c = NSHostingController(rootView: view)
+        c.sizingOptions = .preferredContentSize
+        c.title = title
+        let item = NSTabViewItem(viewController: c)
+        item.label = title
+        item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+        tabs.addTabViewItem(item)
+    }
+    add("Основные", "gearshape", GeneralTab(model: model, app: app))
+    add("Журнал", "list.bullet.rectangle", LogTab(model: model, app: app))
+    add("О программе", "info.circle", AboutTab(model: model))
+    let w = NSWindow(contentViewController: tabs)
+    w.styleMask = [.titled, .closable, .miniaturizable]
+    w.toolbarStyle = .preference
+    w.isReleasedWhenClosed = false
+    w.center()
+    return w
+}
+
+let TAB_WIDTH: CGFloat = 540
+
+struct GeneralTab: View {
     @ObservedObject var model: SettingsModel
     let app: AppDelegate
 
     var body: some View {
         Form {
-            Section("Общие") {
+            Section {
                 Toggle("Запускать при входе", isOn: Binding(get: { model.login }, set: { _ in app.toggleLogin() }))
-            }
-            Section("Уведомления") {
                 Toggle("Сообщать о блокировке и сбоях", isOn: $model.notes)
-                LabeledContent("Разрешение macOS", value: model.systemNotes ? "есть" : "нет")
-                if !model.systemNotes {
-                    Text("Пока разрешения нет, приложение показывает своё окошко в углу экрана.")
-                        .font(.callout).foregroundStyle(.secondary)
-                }
-                HStack {
-                    Button("Показать пробное") { app.testNote() }
-                    Button(model.systemNotes ? "Настройки уведомлений macOS…" : "Включить уведомления…") { app.openNotificationSettings() }
+                if model.notes && !model.systemNotes {
+                    LabeledContent("Уведомления выключены в macOS") { Button("Включить…") { app.openNotificationSettings() } }
                 }
             }
             Section("Служба") {
@@ -49,23 +68,63 @@ struct SettingsView: View {
                     if model.service != .missing { Button("Удалить…", role: .destructive) { app.uninstallService() } }
                 }
             }
-            Section("Последние события") {
-                Text(model.log.isEmpty ? "Журнал пуст" : model.log.joined(separator: "\n"))
-                    .font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Button("Открыть журнал") { app.openLog() }
-            }
         }
         .formStyle(.grouped)
-        .frame(width: 560, height: 700)
+        .frame(width: TAB_WIDTH, height: 310)
     }
 
     var serviceText: String {
         switch model.service {
         case .missing: return "не установлена"
         case .outdated: return "отличается от версии в приложении, обновите"
-        case .current: return model.running ? "работает, версия актуальна" : "установлена, но не отвечает"
+        case .current: return model.running ? "работает" : "установлена, но не отвечает"
         }
+    }
+}
+
+struct LogTab: View {
+    @ObservedObject var model: SettingsModel
+    let app: AppDelegate
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 12) {
+            ScrollView {
+                Text(model.log.isEmpty ? "Журнал пуст" : model.log.reversed().joined(separator: "\n"))
+                    .font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+            }
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+            HStack {
+                Text("Новые записи сверху").font(.callout).foregroundStyle(.secondary)
+                Spacer()
+                Button("Открыть файл журнала") { app.openLog() }
+            }
+        }
+        .padding(20)
+        .frame(width: TAB_WIDTH, height: 420)
+    }
+}
+
+struct AboutTab: View {
+    @ObservedObject var model: SettingsModel
+
+    var body: some View {
+        VStack(spacing: 6) {
+            Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 96, height: 96)
+            Text("AI Route Guard").font(.title2.bold())
+            Text("Версия \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?")")
+                .foregroundStyle(.secondary).textSelection(.enabled)
+            if !model.serviceVersion.isEmpty {
+                Text("Служба \(model.serviceVersion)").foregroundStyle(.secondary)
+            }
+            Text("Пускает Claude и ChatGPT только через Happ. Нет Happ — трафик к ним блокируется.")
+                .multilineTextAlignment(.center).padding(.top, 8)
+            Link("Версии и изменения", destination: URL(string: "https://github.com/MegaRoks/ai-route-guard/releases")!)
+                .padding(.top, 4)
+        }
+        .padding(24)
+        .frame(width: TAB_WIDTH, height: 310)
     }
 }
 

@@ -36,11 +36,11 @@ struct Status: Decodable {
 // Уведомление о состоянии: у каждого вида одна запись в Центре уведомлений и кнопки под ситуацию.
 // Первая кнопка срабатывает и при нажатии на само уведомление.
 enum Note: String, CaseIterable {
-    case happDown, denied, network, service, test, access
+    case happDown, denied, network, service, access
 
     var buttons: [NoteButton] {
         switch self {
-        case .happDown, .test: return [.openHapp]
+        case .happDown: return [.openHapp]
         case .denied: return [.openHapp, .checkNow]
         case .network: return [.openNetwork]
         case .service: return [.openLog]
@@ -84,7 +84,7 @@ func lastLogLines(_ n: Int) -> [String] {
     guard let h = FileHandle(forReadingAtPath: LOG_PATH) else { return [] }
     defer { try? h.close() }
     let size = (try? h.seekToEnd()) ?? 0
-    try? h.seek(toOffset: size > 4096 ? size - 4096 : 0)
+    try? h.seek(toOffset: size > 32768 ? size - 32768 : 0)
     let text = String(decoding: h.readDataToEndOfFile(), as: UTF8.self)
     return Array(text.split(separator: "\n").map(String.init).suffix(n))
 }
@@ -177,7 +177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     // Системное уведомление, если macOS разрешает, иначе своё окошко: оно не требует разрешений.
     func notify(_ title: String, _ body: String, _ note: Note? = nil) {
-        if let note = note, note != .test, !notesEnabled() { return }
+        if note != nil && !notesEnabled() { return }
         let id = note?.rawValue ?? UUID().uuidString
         let center = UNUserNotificationCenter.current()
         center.getNotificationSettings { s in
@@ -212,7 +212,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     // Окошко о проблеме висит, пока она не уйдёт или его не закроют; остальные закрываются сами.
     func showPanel(_ id: String, _ title: String, _ body: String, _ note: Note?) {
-        let lasting = note != nil && note != .test
+        let lasting = note != nil
         if lasting { NSSound(named: "Basso")?.play() }
         panels.show(id: id, title: title, text: body, buttons: note?.buttons ?? [], autoClose: lasting ? nil : 8) { [weak self] in self?.press($0) }
     }
@@ -377,25 +377,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         settings.service = serviceState()
         settings.running = status != nil
         settings.login = FileManager.default.fileExists(atPath: LOGIN_AGENT)
-        settings.log = lastLogLines(6)
+        settings.serviceVersion = status?.version ?? ""
+        let lines = lastLogLines(200)
+        if settings.log != lines { settings.log = lines }   // не сбрасываем выделение без нужды
         checkAccess()
     }
 
     @objc func openSettings() {
         updateSettings()
-        if settingsWindow == nil {
-            let w = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(model: settings, app: self)))
-            w.title = "AI Route Guard — настройки"
-            w.styleMask = [.titled, .closable, .miniaturizable]
-            w.isReleasedWhenClosed = false
-            w.center()
-            settingsWindow = w
-        }
+        if settingsWindow == nil { settingsWindow = makeSettingsWindow(settings, self) }
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
     }
-
-    func testNote() { notify("Пробное уведомление", "Так приложение сообщит о блокировке или сбое.", .test) }
 
     @objc func openNotificationSettings() {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=\(Bundle.main.bundleIdentifier ?? "")")!)
