@@ -70,8 +70,8 @@ enum Level { case ok, blocked, alert, noService }
 func readStatus() -> Status? {
     guard let data = FileManager.default.contents(atPath: STATUS_PATH),
           let st = try? JSONDecoder().decode(Status.self, from: data) else { return nil }
-    // Служба пишет файл каждые ~2 с; старше 20 с — считаем, что она не работает.
-    if Date().timeIntervalSince1970 - Double(st.ts) > 20 { return nil }
+    // Служба пишет файл каждые ~2 с, но при медленной сети ждёт ответов сайтов до 25 с. Старше 45 с — не работает.
+    if Date().timeIntervalSince1970 - Double(st.ts) > 45 { return nil }
     return st
 }
 
