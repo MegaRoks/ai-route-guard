@@ -468,14 +468,20 @@ while :; do
     remove_tunnel "Happ не подключён"
   fi
 
-  if [ $((now - last_resolve)) -ge "$RESOLVE_EVERY" ]; then rotate_log; refresh_ips "$now"; last_resolve=$now; fi
   ok=0; [ -n "$ifc" ] && [ "$verdict" = ok ] && ok=1
+  [ -n "$ifc" ] || { egress_country=""; egress_ip=""; }
   sync_openai "$ifc" "$ok"
+  # Без сети DNS отвечает долго, поэтому маршруты и состояние обновляем до него
+  [ "$ifc" != "$prev_if" ] && write_status "$now" "$ifc"
+
+  if [ $((now - last_resolve)) -ge "$RESOLVE_EVERY" ]; then
+    rotate_log; refresh_ips "$now"; last_resolve=$now
+    sync_openai "$ifc" "$ok"
+  fi
   sync_openai6
   drop_foreign "$now" "$ifc" "$ok"
   check_bypass "$now" "$ifc" "$ok"
   check_primary "$now"
-  [ -n "$ifc" ] || { egress_country=""; egress_ip=""; }
   write_status "$now" "$ifc"
 
   prev_if=$ifc

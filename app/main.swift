@@ -13,7 +13,7 @@ let DAEMON_PLIST = "/Library/LaunchDaemons/local.ai-route-guard.plist"
 let DAEMON_SCRIPT = "/usr/local/sbin/ai-route-guard"
 let LOGIN_AGENT = NSHomeDirectory() + "/Library/LaunchAgents/local.ai-route-guard.app.plist"
 let HAPP_BUNDLE = "su.ffg.happ"
-let HAPP_DOWN_NOTIFY_AFTER: TimeInterval = 15
+let BLOCKED_NOTIFY_AFTER: TimeInterval = 4    // короткое переключение VPN - не повод для уведомления
 
 struct Status: Decodable {
     let version: String
@@ -38,11 +38,11 @@ struct Status: Decodable {
 // Уведомление о состоянии: у каждого вида одна запись в Центре уведомлений и кнопки под ситуацию.
 // Первая кнопка срабатывает и при нажатии на само уведомление.
 enum Note: String, CaseIterable {
-    case happDown, denied, network, bypass, service, access
+    case blocked, denied, network, bypass, service, access
 
     var buttons: [NoteButton] {
         switch self {
-        case .happDown: return [.openHapp]
+        case .blocked: return [.openHapp]
         case .denied: return [.openHapp, .checkNow]
         case .network, .bypass: return [.openNetwork]
         case .service: return [.openLog]
@@ -108,8 +108,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     var prevProblem = ""
     var prevBypassed = false
     var prevVerdict = ""
-    var happDownSince: Date?
-    var happDownNotified = false
+    var blockedSince: Date?
+    var blockedReason = ""
+    var blockedText = ""       // о чём уже сообщили; пусто - ни о чём
     let panels = NotePanels()
     let settings = SettingsModel()
     var settingsWindow: NSWindow?
@@ -275,15 +276,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                 notify("Выход Happ в \(st.country)", "Claude и ChatGPT заблокированы, пока выход не сменится.", .denied)
             }
             if st.verdict != "deny" && prevVerdict == "deny" { clear(.denied) }
-            if st.happ_if.isEmpty {
-                if happDownSince == nil { happDownSince = Date() }
-                if !happDownNotified, let t = happDownSince, Date().timeIntervalSince(t) >= HAPP_DOWN_NOTIFY_AFTER {
-                    notify("Happ не подключён", "Claude и ChatGPT заблокированы, пока Happ не вернётся.", .happDown)
-                    happDownNotified = true
+            // Любая причина оранжевого значка: нет Happ, выход не проверен, ИИ идёт через Happ не полностью
+            if lv == .blocked {
+                let text = headline(lv)
+                if blockedSince == nil || text != blockedReason { blockedReason = text; blockedSince = Date() }
+                if text != blockedText, let since = blockedSince, Date().timeIntervalSince(since) >= BLOCKED_NOTIFY_AFTER {
+                    if st.happ_if.isEmpty { notify("Happ не подключён", "Claude и ChatGPT заблокированы, пока Happ не вернётся.", .blocked) }
+                    else { notify("Проблема с доступом к ИИ", text, .blocked) }
+                    blockedText = text
                 }
             } else {
-                if happDownNotified { clear(.happDown) }
-                happDownSince = nil; happDownNotified = false
+                if !blockedText.isEmpty { clear(.blocked) }
+                blockedSince = nil; blockedText = ""
             }
             prevProblem = st.problem
             prevVerdict = st.verdict
