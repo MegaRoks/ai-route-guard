@@ -13,6 +13,9 @@ final class SettingsModel: ObservableObject {
     @Published var login = false
     @Published var systemNotes = false     // разрешены ли системные уведомления
     @Published var serviceVersion = ""
+    @Published var vpnID = DEFAULT_VPN
+    @Published var vpns: [String] = []
+    @Published var canChooseVPN = false    // служба старой версии выбирать VPN не умеет
     @Published var log: [String] = []
     @Published var notes = notesEnabled() {
         didSet { UserDefaults.standard.set(notes, forKey: NOTES_KEY) }
@@ -61,6 +64,17 @@ struct GeneralTab: View {
                     LabeledContent("Уведомления выключены в macOS") { Button("Включить…") { app.openNotificationSettings() } }
                 }
             }
+            Section {
+                Picker("VPN для ИИ", selection: Binding(get: { model.vpnID }, set: { id in DispatchQueue.main.async { app.chooseVPN(id) } })) {
+                    ForEach(choices, id: \.self) { id in
+                        Text(displayName(id) + (model.vpns.contains(id) ? "" : " — не найден")).tag(id)
+                    }
+                }
+                .disabled(!model.canChooseVPN)
+            } footer: {
+                Text("В списке VPN, которые знает macOS. Для смены нужен пароль администратора.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
             Section("Служба") {
                 LabeledContent("Состояние", value: serviceText)
                 HStack {
@@ -70,8 +84,11 @@ struct GeneralTab: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: TAB_WIDTH, height: 310)
+        .frame(width: TAB_WIDTH, height: 400)
     }
+
+    // Выбранный VPN остаётся в списке, даже если его удалили из системы
+    var choices: [String] { model.vpns.contains(model.vpnID) ? model.vpns : [model.vpnID] + model.vpns }
 
     var serviceText: String {
         switch model.service {
@@ -118,7 +135,7 @@ struct AboutTab: View {
             if !model.serviceVersion.isEmpty {
                 Text("Служба \(model.serviceVersion)").foregroundStyle(.secondary)
             }
-            Text("Пускает Claude и ChatGPT только через Happ. Нет Happ — трафик к ним блокируется.")
+            Text("Пускает Claude и ChatGPT только через выбранный VPN: \(displayName(model.vpnID)). Нет его — трафик к ним блокируется.")
                 .multilineTextAlignment(.center).padding(.top, 8)
             Link("Версии и изменения", destination: URL(string: "https://github.com/MegaRoks/ai-route-guard/releases")!)
                 .padding(.top, 4)

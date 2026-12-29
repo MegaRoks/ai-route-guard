@@ -12,13 +12,14 @@ let LOG_PATH = "/var/log/ai-route-guard.log"
 let DAEMON_PLIST = "/Library/LaunchDaemons/local.ai-route-guard.plist"
 let DAEMON_SCRIPT = "/usr/local/sbin/ai-route-guard"
 let LOGIN_AGENT = NSHomeDirectory() + "/Library/LaunchAgents/local.ai-route-guard.app.plist"
-let HAPP_BUNDLE = "su.ffg.happ"
+let DEFAULT_VPN = "su.ffg.happ"
+var vpnName = "Happ"      // имя выбранного VPN для текстов
 let BLOCKED_NOTIFY_AFTER: TimeInterval = 4    // короткое переключение VPN - не повод для уведомления
 
 struct Status: Decodable {
     let version: String
     let ts: Int
-    let happ_if: String
+    let happ_if: String       // туннель выбранного VPN: имя поля осталось с тех пор, когда им был только Happ
     let verdict: String
     let country: String
     let egress_ip: String
@@ -28,6 +29,8 @@ struct Status: Decodable {
     let openai_via_happ: Int
     let openai6_open: Int?   // незакрытые IPv6-адреса; служба старой версии поле не пишет
     let problem: String
+    let vpn_id: String?      // выбранный VPN и знает ли его macOS; служба старой версии поля не пишет
+    let vpn_found: Bool?
     let bypass: String?      // ИИ идёт в обход маршрутов; служба старой версии поле не пишет
 
     var bypassed: Bool { !(bypass ?? "").isEmpty }
@@ -42,8 +45,8 @@ enum Note: String, CaseIterable {
 
     var buttons: [NoteButton] {
         switch self {
-        case .blocked: return [.openHapp]
-        case .denied: return [.openHapp, .checkNow]
+        case .blocked: return [.openVPN]
+        case .denied: return [.openVPN, .checkNow]
         case .network, .bypass: return [.openNetwork]
         case .service: return [.openLog]
         case .access: return [.allowNotes]
@@ -52,11 +55,11 @@ enum Note: String, CaseIterable {
 }
 
 enum NoteButton: String {
-    case openHapp, checkNow, openNetwork, openLog, allowNotes
+    case openVPN, checkNow, openNetwork, openLog, allowNotes
 
     var title: String {
         switch self {
-        case .openHapp: return "Открыть Happ"
+        case .openVPN: return "Открыть \(vpnName)"
         case .checkNow: return "Проверить снова"
         case .openNetwork: return "Настройки сети"
         case .openLog: return "Открыть журнал"
@@ -80,6 +83,36 @@ func level(_ st: Status?) -> Level {
     if st.bypassed || !st.problem.isEmpty || st.verdict == "deny" { return .alert }
     if st.happ_if.isEmpty || st.verdict != "ok" || !st.claudeOK || !st.openaiOK { return .blocked }
     return .ok
+}
+
+func isVPNID(_ id: String) -> Bool { id.range(of: "^[A-Za-z0-9][A-Za-z0-9.-]{0,127}$", options: .regularExpression) != nil }
+
+// Имя программы по идентификатору; не установлена - сам идентификатор
+func displayName(_ id: String) -> String {
+    if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
+        return url.deletingPathExtension().lastPathComponent
+    }
+    return id == DEFAULT_VPN ? "Happ" : id
+}
+
+// Идентификаторы VPN из `scutil --nc list`: последнее поле строки вида [VPN:su.ffg.happ]
+func systemVPNs() -> [String] {
+    let p = Process(), pipe = Pipe()
+    p.executableURL = URL(fileURLWithPath: "/usr/sbin/scutil"); p.arguments = ["--nc", "list"]
+    p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
+    guard (try? p.run()) != nil else { return [] }
+    let text = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    p.waitUntilExit()
+    return parseVPNs(text)
+}
+
+func parseVPNs(_ text: String) -> [String] {
+    let ids = text.split(separator: "\n").compactMap { line -> String? in
+        guard let last = line.split(separator: " ").last, last.hasPrefix("[VPN:"), last.hasSuffix("]") else { return nil }
+        let id = String(last.dropFirst(5).dropLast())
+        return isVPNID(id) ? id : nil
+    }
+    return Array(Set(ids)).sorted()
 }
 
 func lastLogLines(_ n: Int) -> [String] {
@@ -114,17 +147,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     let panels = NotePanels()
     let settings = SettingsModel()
     var settingsWindow: NSWindow?
+    var lastVPNScan = Date.distantPast
 
     func applicationDidFinishLaunching(_ n: Notification) {
         menu.delegate = self
         item.menu = menu
         let center = UNUserNotificationCenter.current()
         center.delegate = self
-        center.setNotificationCategories(Set(Note.allCases.map { note in
-            UNNotificationCategory(identifier: note.rawValue,
-                                   actions: note.buttons.map { UNNotificationAction(identifier: $0.rawValue, title: $0.title) },
-                                   intentIdentifiers: [])
-        }))
+        registerButtons()
         center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
             // Если уведомления выключены, macOS отказывает молча, без запроса - просим включить сами
             DispatchQueue.main.async {
@@ -140,11 +170,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     func refresh() {
         status = readStatus()
+        updateVPNName()
         let lv = level(status)
         updateButton(lv)
         notifyOnChanges(lv)
         prevLevel = lv
         if settingsWindow?.isVisible == true { updateSettings() }
+    }
+
+    // Имя VPN стоит и на кнопках уведомлений, поэтому при смене VPN кнопки регистрируем заново.
+    func registerButtons() {
+        UNUserNotificationCenter.current().setNotificationCategories(Set(Note.allCases.map { note in
+            UNNotificationCategory(identifier: note.rawValue,
+                                   actions: note.buttons.map { UNNotificationAction(identifier: $0.rawValue, title: $0.title) },
+                                   intentIdentifiers: [])
+        }))
+    }
+
+    func updateVPNName() {
+        let name = displayName(status?.vpn_id ?? settings.vpnID)
+        if name != vpnName { vpnName = name; registerButtons() }
     }
 
     func updateButton(_ lv: Level) {
@@ -166,15 +211,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     func headline(_ lv: Level) -> String {
         guard let st = status else { return "Служба не работает — ИИ без защиты маршрутов" }
         switch lv {
-        case .ok: return "Claude и ChatGPT идут через Happ"
+        case .ok: return "Claude и ChatGPT идут через \(vpnName)"
         case .alert:
-            if st.bypassed { return "ИИ идёт мимо Happ — отключите другой VPN или прокси" }
-            return st.problem.isEmpty ? "Выход Happ в запрещённой стране — ИИ заблокирован" : "Сбой сети: " + st.problem
+            if st.bypassed { return "ИИ идёт мимо \(vpnName) — отключите другой VPN или прокси" }
+            return st.problem.isEmpty ? "Выход \(vpnName) в запрещённой стране — ИИ заблокирован" : "Сбой сети: " + st.problem
         case .blocked:
-            if st.happ_if.isEmpty { return "Happ не подключён — ИИ заблокирован" }
-            if st.verdict != "ok" { return "Проверяю выход Happ — ИИ пока заблокирован" }
-            if !st.claudeOK { return "Claude не идёт через Happ" }
-            return "Claude идёт через Happ, ChatGPT — не полностью"
+            if st.vpn_found == false { return "\(vpnName) не найден — ИИ заблокирован, выберите VPN в настройках" }
+            if st.happ_if.isEmpty { return "\(vpnName) не подключён — ИИ заблокирован" }
+            if st.verdict != "ok" { return "Проверяю выход \(vpnName) — ИИ пока заблокирован" }
+            if !st.claudeOK { return "Claude не идёт через \(vpnName)" }
+            return "Claude идёт через \(vpnName), ChatGPT — не полностью"
         case .noService: return ""
         }
     }
@@ -248,7 +294,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     func press(_ button: NoteButton) {
         switch button {
-        case .openHapp: openHapp()
+        case .openVPN: openVPN()
         case .checkNow: checkNow()
         case .openNetwork: openNetwork()
         case .openLog: openLog()
@@ -268,12 +314,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             }
             if st.problem.isEmpty && !prevProblem.isEmpty { clear(.network) }
             if st.bypassed && !prevBypassed {
-                notify("ИИ идёт мимо Happ", "\(st.bypass ?? ""). Отключите другой VPN или прокси.", .bypass)
+                notify("ИИ идёт мимо \(vpnName)", "\(st.bypass ?? ""). Отключите другой VPN или прокси.", .bypass)
             }
             if !st.bypassed && prevBypassed { clear(.bypass) }
             prevBypassed = st.bypassed
             if st.verdict == "deny" && prevVerdict != "deny" {
-                notify("Выход Happ в \(st.country)", "Claude и ChatGPT заблокированы, пока выход не сменится.", .denied)
+                notify("Выход \(vpnName) в \(st.country)", "Claude и ChatGPT заблокированы, пока выход не сменится.", .denied)
             }
             if st.verdict != "deny" && prevVerdict == "deny" { clear(.denied) }
             // Любая причина оранжевого значка: нет Happ, выход не проверен, ИИ идёт через Happ не полностью
@@ -281,7 +327,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                 let text = headline(lv)
                 if blockedSince == nil || text != blockedReason { blockedReason = text; blockedSince = Date() }
                 if text != blockedText, let since = blockedSince, Date().timeIntervalSince(since) >= BLOCKED_NOTIFY_AFTER {
-                    if st.happ_if.isEmpty { notify("Happ не подключён", "Claude и ChatGPT заблокированы, пока Happ не вернётся.", .blocked) }
+                    if st.vpn_found == false { notify("\(vpnName) не найден", "Claude и ChatGPT заблокированы. Выберите другой VPN в настройках.", .blocked) }
+                    else if st.happ_if.isEmpty { notify("\(vpnName) не подключён", "Claude и ChatGPT заблокированы, пока \(vpnName) не вернётся.", .blocked) }
                     else { notify("Проблема с доступом к ИИ", text, .blocked) }
                     blockedText = text
                 }
@@ -304,12 +351,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
         if let st = status {
             if !st.country.isEmpty { m.addItem(info("Выход: \(st.country) · \(st.egress_ip)")) }
-            m.addItem(info(st.happ_if.isEmpty ? "Happ: не подключён"
-                                              : "Happ: подключён (\(st.happ_if))"))
+            m.addItem(info(st.happ_if.isEmpty ? "\(vpnName): " + (st.vpn_found == false ? "не найден" : "не подключён")
+                                              : "\(vpnName): подключён (\(st.happ_if))"))
             if !st.primary_if.isEmpty && st.problem.isEmpty && st.primary_if != st.happ_if {
-                m.addItem(info("Обычный трафик: через \(st.primary_if), не через Happ"))
+                m.addItem(info("Обычный трафик: через \(st.primary_if), не через \(vpnName)"))
             }
-            if let b = st.bypass, !b.isEmpty { m.addItem(info("В обход Happ: " + b)) }
+            if let b = st.bypass, !b.isEmpty { m.addItem(info("В обход \(vpnName): " + b)) }
             m.addItem(info("Claude: " + via(st.claude_via, st.happ_if)))
             m.addItem(info("ChatGPT: " + openaiLine(st)))
             if let n = st.openai6_open, n > 0 { m.addItem(info("ChatGPT: не закрыто IPv6-адресов: \(n)")) }
@@ -319,7 +366,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
         m.addItem(.separator())
         m.addItem(action("Проверить сейчас", #selector(checkNow), enabled: status != nil))
-        if let st = status, st.happ_if.isEmpty || st.verdict == "deny" { m.addItem(action("Открыть Happ", #selector(openHapp))) }
+        if let st = status, st.happ_if.isEmpty || st.verdict == "deny" { m.addItem(action("Открыть \(vpnName)", #selector(openVPN))) }
         if let st = status, st.bypassed || !st.problem.isEmpty { m.addItem(action("Открыть настройки сети", #selector(openNetwork))) }
         // Службу пора поставить или обновить - пункт прямо в меню; остальное в настройках
         switch serviceState() {
@@ -337,14 +384,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     func openaiLine(_ st: Status) -> String {
         if st.openai_total == 0 { return "адреса ещё не известны, маршрутов нет" }
-        if st.openai_via_happ > 0 && !st.happ_if.isEmpty { return "через Happ · \(st.openai_via_happ) из \(st.openai_total) адресов" }
+        if st.openai_via_happ > 0 && !st.happ_if.isEmpty { return "через \(vpnName) · \(st.openai_via_happ) из \(st.openai_total) адресов" }
         return "заблокирован · \(st.openai_total) адресов под защитой"
     }
 
     func via(_ v: String, _ happ: String) -> String {
         if v == "blackhole" { return "заблокирован" }
-        if !happ.isEmpty && v == happ { return "через Happ" }
-        return "через \(v.isEmpty ? "?" : v) — НЕ через Happ"
+        if !happ.isEmpty && v == happ { return "через \(vpnName)" }
+        return "через \(v.isEmpty ? "?" : v) — НЕ через \(vpnName)"
     }
 
     func info(_ title: String, bold: Bool = false) -> NSMenuItem {
@@ -368,9 +415,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
     }
 
-    @objc func openHapp() {
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: HAPP_BUNDLE) else {
-            notify("AI Route Guard", "Приложение Happ не найдено."); return
+    @objc func openVPN() {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: status?.vpn_id ?? DEFAULT_VPN) else {
+            notify("AI Route Guard", "Приложение \(vpnName) не найдено."); return
         }
         NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
     }
@@ -392,10 +439,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         settings.service = serviceState()
         settings.running = status != nil
         settings.login = FileManager.default.fileExists(atPath: LOGIN_AGENT)
+        settings.canChooseVPN = status?.vpn_id != nil
+        settings.vpnID = status?.vpn_id ?? DEFAULT_VPN
+        scanVPNs()
         settings.serviceVersion = status?.version ?? ""
         let lines = lastLogLines(200)
         if settings.log != lines { settings.log = lines }   // не сбрасываем выделение без нужды
         checkAccess()
+    }
+
+    // Список VPN из macOS; в фоне и не чаще раза в 10 с
+    func scanVPNs() {
+        guard Date().timeIntervalSince(lastVPNScan) > 10 else { return }
+        lastVPNScan = Date()
+        DispatchQueue.global().async {
+            let found = systemVPNs()
+            DispatchQueue.main.async { if self.settings.vpns != found { self.settings.vpns = found } }
+        }
     }
 
     @objc func openSettings() {
@@ -413,19 +473,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         NSWorkspace.shared.open(URL(fileURLWithPath: LOG_PATH))
     }
 
-    func runPrivileged(_ scriptName: String, prompt: String) {
+    func runPrivileged(_ scriptName: String, arg: String? = nil, prompt: String, done: String) {
         guard let path = Bundle.main.path(forResource: scriptName, ofType: "sh") else {
             notify("AI Route Guard", "В приложении нет \(scriptName).sh"); return
         }
         let q = path.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-        let r = runAppleScript("do shell script \"/bin/bash \" & quoted form of \"\(q)\" with prompt \"\(prompt)\" with administrator privileges")
-        if r.ok { notify("AI Route Guard", scriptName == "install" ? "Служба установлена" : "Служба удалена") }
+        let argument = arg.map { " & \" \" & quoted form of \"\($0)\"" } ?? ""   // arg проверен вызывающим
+        let r = runAppleScript("do shell script \"/bin/bash \" & quoted form of \"\(q)\"\(argument) with prompt \"\(prompt)\" with administrator privileges")
+        if r.ok { notify("AI Route Guard", done) }
         else if !r.result.contains("-128") && !r.result.lowercased().contains("cancel") { notify("AI Route Guard", "Ошибка: \(r.result)") }
         refresh()
     }
 
-    @objc func installService() { runPrivileged("install", prompt: "AI Route Guard устанавливает службу маршрутов для Claude и ChatGPT.") }
-    @objc func uninstallService() { runPrivileged("uninstall", prompt: "AI Route Guard удаляет службу и её маршруты.") }
+    @objc func installService() { runPrivileged("install", prompt: "AI Route Guard устанавливает службу маршрутов для Claude и ChatGPT.", done: "Служба установлена") }
+    @objc func uninstallService() { runPrivileged("uninstall", prompt: "AI Route Guard удаляет службу и её маршруты.", done: "Служба удалена") }
+
+    func chooseVPN(_ id: String) {
+        guard id != settings.vpnID, isVPNID(id) else { return }
+        runPrivileged("set-vpn", arg: id, prompt: "AI Route Guard будет пускать Claude и ChatGPT только через \(displayName(id).filter { $0 != "\"" && $0 != "\\" }).",
+                      done: "VPN для ИИ: \(displayName(id))")
+        updateSettings()
+    }
 
     @objc func toggleLogin() {
         let fm = FileManager.default

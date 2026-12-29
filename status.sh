@@ -3,13 +3,14 @@
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 echo "== служба"
 launchctl print system/local.ai-route-guard 2>/dev/null | awk '/^\tstate|pid =/' || echo "не установлена"
+echo "== VPN для ИИ: $(cat /var/db/ai-route-guard.vpn 2>/dev/null || echo su.ffg.happ)"
 echo "== маршруты"
 netstat -rn -f inet | awk 'NR == 4 || $1 ~ /^160\.79\.10[45]/'
 netstat -rn -f inet6 | awk '$1 == "2607:6bc0::/48"'
 echo "== куда ядро отправит claude.ai (160.79.104.10)"
 route -n get 160.79.104.10 | awk '/interface:|flags:/'
 echo "== что видит claude.ai"
-curl -s -m 8 https://claude.ai/cdn-cgi/trace | grep -E '^(ip|loc)=' || echo "не отвечает (если Happ выключен - так и должно быть)"
+curl -s -m 8 https://claude.ai/cdn-cgi/trace | grep -E '^(ip|loc)=' || echo "не отвечает (если VPN для ИИ выключен - так и должно быть)"
 echo "== ChatGPT: адресов под защитой, маршрутов /32 по интерфейсам"
 [ -f /var/db/ai-route-guard.ips ] && wc -l < /var/db/ai-route-guard.ips | tr -d ' '
 [ -f /var/db/ai-route-guard.ips ] && netstat -rn -f inet | awk '

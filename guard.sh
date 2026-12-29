@@ -1,5 +1,6 @@
 #!/bin/bash
-# ai-route-guard: трафик к сети Anthropic (Claude) идёт только через туннель Happ.
+# ai-route-guard: трафик к сети Anthropic (Claude) идёт только через туннель выбранного VPN.
+# По умолчанию это Happ, и дальше в комментариях он так и назван.
 # Нет Happ или выход Happ оказался в запрещённой стране - трафик никуда не идёт.
 #
 # Как устроено (самый узкий маршрут побеждает):
@@ -23,7 +24,8 @@
 set -u
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 
-HAPP_BUNDLE="su.ffg.happ"          # по нему ищем сервис Happ в scutil --nc list
+DEFAULT_VPN="su.ffg.happ"          # Happ: через него пускаем ИИ, пока не выбран другой VPN
+VPN_FILE="${VPN_FILE:-/var/db/ai-route-guard.vpn}"   # выбранный VPN, идентификатор из scutil --nc list
 DENY_COUNTRIES="RU"                 # выход Happ в этих странах = блокировать Claude
 CHECK_HOST="claude.ai"              # по его /cdn-cgi/trace узнаём страну и адрес выхода
 BYPASS_HOSTS="claude.ai chatgpt.com" # по ним проверяем, не идёт ли ИИ в обход маршрутов
@@ -58,6 +60,7 @@ LOG_MAX=1048576                     # больше - журнал уходит �
 DRY_RUN="${DRY_RUN:-0}"
 BH6_FAILED=""
 CUR_PROBLEM=""; pif=""; egress_country=""; egress_ip=""
+VPN_ID=""; VPN_LABEL=""; VPN_FOUND=0; VPN_IF=""
 EXPIRED=""; EXPIRED6=""; OPEN6=0; OPEN6_LOGGED=0
 MODE="${1:-}"
 ONCE=0; [ "$MODE" = "--once" ] && ONCE=1
@@ -74,19 +77,35 @@ rotate_log() {
 
 R() { if [ "$DRY_RUN" = 1 ]; then echo "  [dry-run] route $*"; else route -q -n "$@" >/dev/null 2>&1; fi; }
 
-happ_uuid() {
-  scutil --nc list 2>/dev/null | awk -v b="($HAPP_BUNDLE)" 'index($0, b) {
-    for (i = 1; i <= NF; i++) if ($i ~ /^[0-9A-F-]{36}$/) { print $i; exit } }'
+# VPN для ИИ выбирают в приложении (set-vpn.sh, нужен пароль). Нет файла или он испорчен - Happ.
+load_vpn() {
+  local id=""
+  [ -f "$VPN_FILE" ] && read -r id < "$VPN_FILE"
+  [[ "$id" =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,127}$ ]] || id=$DEFAULT_VPN
+  [ "$id" = "$VPN_ID" ] && return 0
+  [ -n "$VPN_ID" ] && log "VPN для ИИ: $id (был $VPN_ID)"
+  VPN_ID=$id; VPN_LABEL=$id; [ "$id" = "$DEFAULT_VPN" ] && VPN_LABEL="Happ"
+  return 0
 }
 
-# Имя utun Happ, если он подключён; иначе пусто.
-happ_if() {
-  local uuid st ifc
-  uuid=$(happ_uuid); [ -n "$uuid" ] || return 0
-  st=$(scutil --nc status "$uuid" 2>/dev/null) || return 0
-  [ "$(printf '%s\n' "$st" | head -1)" = "Connected" ] || return 0
-  ifc=$(printf '%s\n' "$st" | awk '$1 == "InterfaceName" && $3 ~ /^utun[0-9]+$/ { print $3; exit }')
-  [ -n "$ifc" ] && ifconfig "$ifc" >/dev/null 2>&1 && echo "$ifc"
+# Сервисы выбранного VPN. Сверяем последнее поле: имя в кавычках программа задаёт сама и может вписать туда что угодно.
+vpn_uuids() {
+  scutil --nc list 2>/dev/null | awk -v b="[VPN:$VPN_ID]" '$NF == b {
+    for (i = 1; i <= NF; i++) if ($i ~ /^[0-9A-F-]{36}$/) { print $i; break } }'
+}
+
+# Находит туннель выбранного VPN: VPN_FOUND=1, если macOS его знает; VPN_IF - имя utun, если он подключён.
+find_vpn() {
+  local uuid st i
+  VPN_FOUND=0; VPN_IF=""
+  for uuid in $(vpn_uuids); do
+    VPN_FOUND=1
+    st=$(scutil --nc status "$uuid" 2>/dev/null) || continue
+    [ "$(printf '%s\n' "$st" | head -1)" = "Connected" ] || continue
+    i=$(printf '%s\n' "$st" | awk '$1 == "InterfaceName" && $3 ~ /^utun[0-9]+$/ { print $3; exit }')
+    [ -n "$i" ] && ifconfig "$i" >/dev/null 2>&1 && { VPN_IF=$i; return 0; }
+  done
+  return 0
 }
 
 # Есть ли в снимке таблицы ($ROUTES) маршрут: $1 - имя как в netstat, $2 - "B" (blackhole), интерфейс или "any".
@@ -122,7 +141,7 @@ ensure_tunnel() { # $1 = utunN
       changed=1
     fi
   done
-  [ "$changed" = 1 ] && log "Claude -> $1 (Happ)"
+  [ "$changed" = 1 ] && log "Claude -> $1 ($VPN_LABEL)"
 }
 
 remove_tunnel() { # $1 = причина
@@ -221,8 +240,8 @@ sync_openai() { # $1 = utun Happ или пусто, $2 = 1 если можно �
   printf '%s\n' "$plan" | while read -r cmd; do R $cmd || log "ОШИБКА: route $cmd"; done
   adds=$(printf '%s\n' "$plan" | grep -c -- '-interface')
   dels=$(printf '%s\n' "$plan" | grep -c '^delete .*/32')
-  if [ "$adds" -gt 0 ]; then log "ChatGPT -> $1 (Happ): $adds адресов"
-  elif [ "$dels" -gt 0 ]; then log "ChatGPT заблокирован: сняты $dels маршрутов на Happ"; fi
+  if [ "$adds" -gt 0 ]; then log "ChatGPT -> $1 ($VPN_LABEL): $adds адресов"
+  elif [ "$dels" -gt 0 ]; then log "ChatGPT заблокирован: сняты $dels маршрутов на $VPN_LABEL"; fi
   [ "$DRY_RUN" = 1 ] || ROUTES=$(netstat -rn -f inet 2>/dev/null)   # write_status считает уже новые маршруты
 }
 
@@ -336,15 +355,15 @@ check_bypass() { # $1 = сейчас, $2 = utun Happ или пусто, $3 = 1 �
   done <<< "$res"
 
   if [ -z "$found" ]; then
-    [ -n "$BYPASS" ] && log "ИИ больше не идёт в обход Happ"
+    [ -n "$BYPASS" ] && log "ИИ больше не идёт в обход $VPN_LABEL"
     BYPASS=""; bypass_hits=0
     return 0
   fi
   bypass_hits=$((bypass_hits + 1))   # одному расхождению не верим, перепроверяем через CHECK_BAD
   [ "$bypass_hits" -ge 2 ] || return 0
   if [ -z "$BYPASS" ]; then
-    log "ВНИМАНИЕ: ИИ идёт в обход Happ: $found${proxy:+, в системе включён прокси $proxy}"
-    notify "ИИ идёт мимо Happ: $found. Отключите другой VPN или прокси."
+    log "ВНИМАНИЕ: ИИ идёт в обход $VPN_LABEL: $found${proxy:+, в системе включён прокси $proxy}"
+    notify "ИИ идёт мимо $VPN_LABEL: $found. Отключите другой VPN или прокси."
   fi
   BYPASS=$found
 }
@@ -386,6 +405,7 @@ check_primary() { # $1 = сейчас
   fi
 }
 
+# happ_if и openai_via_happ названы по-старому, чтобы не ломать приложение прежней версии: это выбранный VPN.
 # Состояние для приложения: один JSON, записывается атомарно в каталог, куда пишет только root.
 write_status() { # $1 = сейчас, $2 = utun Happ или пусто
   local claude_via total via dir tmp
@@ -401,14 +421,15 @@ write_status() { # $1 = сейчас, $2 = utun Happ или пусто
   fi
   dir=$(dirname "$STATUS_FILE"); [ -d "$dir" ] || mkdir -p -m 755 "$dir"
   tmp="$STATUS_FILE.tmp"
-  printf '{"version":"%s","ts":%s,"happ_if":"%s","verdict":"%s","country":"%s","egress_ip":"%s","primary_if":"%s","claude_via":"%s","openai_total":%s,"openai_via_happ":%s,"openai6_open":%s,"problem":"%s","bypass":"%s"}\n' \
+  printf '{"version":"%s","ts":%s,"happ_if":"%s","verdict":"%s","country":"%s","egress_ip":"%s","primary_if":"%s","claude_via":"%s","openai_total":%s,"openai_via_happ":%s,"openai6_open":%s,"problem":"%s","bypass":"%s","vpn_id":"%s","vpn_found":%s}\n' \
     "$VERSION" "$1" "$2" "$verdict" "$egress_country" "$egress_ip" "$pif" \
-    "$claude_via" "$total" "$via" "$OPEN6" "$CUR_PROBLEM" "$BYPASS" > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$STATUS_FILE"
+    "$claude_via" "$total" "$via" "$OPEN6" "$CUR_PROBLEM" "$BYPASS" "$VPN_ID" "$([ "$VPN_FOUND" = 1 ] && echo true || echo false)" > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$STATUS_FILE"
 }
 
 if [ "$MODE" = "--cleanup" ]; then
   ROUTES=$(netstat -rn -f inet 2>/dev/null)
-  sync_openai "$(happ_if)" 0 1
+  load_vpn; find_vpn
+  sync_openai "$VPN_IF" 0 1
   sync_openai6 1
   rm -f "$STATE" "$STATE6"
   log "маршруты ChatGPT сняты"
@@ -420,12 +441,13 @@ verdict="unknown"   # unknown | ok | deny
 last_check=0
 check_fails=0         # неудачных проверок выхода подряд
 last_resolve=0
-log "старт (DENY=$DENY_COUNTRIES, DRY_RUN=$DRY_RUN)"
+load_vpn
+log "старт (VPN=$VPN_LABEL, DENY=$DENY_COUNTRIES, DRY_RUN=$DRY_RUN)"
 
 while :; do
   ROUTES=$(netstat -rn -f inet 2>/dev/null)
   ensure_blackhole
-  ifc=$(happ_if)
+  load_vpn; find_vpn; ifc=$VPN_IF
   now=$(date +%s)
 
   if [ -e "$TRIGGER" ]; then   # «Проверить сейчас» из приложения; файл только удаляем, не читаем
@@ -433,9 +455,9 @@ while :; do
   fi
 
   if [ "$ifc" != "$prev_if" ]; then
-    log "туннель Happ: ${ifc:-нет}"
+    log "туннель $VPN_LABEL: ${ifc:-нет}"
     # Маршруты на исчезнувший туннель ядро уже удалило само, остался blackhole.
-    [ -z "$ifc" ] && [ -n "$prev_if" ] && [ "$prev_if" != "-" ] && log "Claude и ChatGPT заблокированы: Happ не подключён"
+    [ -z "$ifc" ] && [ -n "$prev_if" ] && [ "$prev_if" != "-" ] && log "Claude и ChatGPT заблокированы: $VPN_LABEL не подключён"
     verdict="unknown"; last_check=0; check_fails=0; last_bypass=0; happ_ips=""
   fi
 
@@ -449,23 +471,23 @@ while :; do
         check_fails=$((check_fails + 1))
         if [ "$verdict" = ok ] && [ "$check_fails" -ge "$CHECK_FAILS" ]; then
           verdict="unknown"; egress_country=""; egress_ip=""
-          log "ВНИМАНИЕ: выход Happ не удалось проверить $check_fails раз подряд, блокирую Claude и ChatGPT"
+          log "ВНИМАНИЕ: выход $VPN_LABEL не удалось проверить $check_fails раз подряд, блокирую Claude и ChatGPT"
         elif [ "$check_fails" = 1 ]; then
           if [ "$verdict" = ok ]; then log "проверка выхода не удалась, повторю через $CHECK_BAD с"
           else log "проверка выхода не удалась, Claude и ChatGPT пока заблокированы"; fi
         fi
       elif denied "$c"; then
-        [ "$verdict" = deny ] || log "ВНИМАНИЕ: через Happ claude.ai видит страну $c"
+        [ "$verdict" = deny ] || log "ВНИМАНИЕ: через $VPN_LABEL claude.ai видит страну $c"
         verdict="deny"
       else
-        [ "$verdict" = ok ] || log "выход Happ: $c"
+        [ "$verdict" = ok ] || log "выход $VPN_LABEL: $c"
         verdict="ok"
       fi
       [ -n "$c" ] && { egress_country=$c; check_fails=0; }
     fi
-    if [ "$verdict" = ok ]; then ensure_tunnel "$ifc"; else remove_tunnel "выход Happ не подтверждён ($verdict)"; fi
+    if [ "$verdict" = ok ]; then ensure_tunnel "$ifc"; else remove_tunnel "выход $VPN_LABEL не подтверждён ($verdict)"; fi
   else
-    remove_tunnel "Happ не подключён"
+    remove_tunnel "$VPN_LABEL не подключён"
   fi
 
   ok=0; [ -n "$ifc" ] && [ "$verdict" = ok ] && ok=1

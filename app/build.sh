@@ -24,7 +24,7 @@ for p in "${pids[@]}"; do wait "$p"; done
 lipo -create "$here/build/AIRouteGuard-arm64" "$here/build/AIRouteGuard-x86_64" -output "$out/Contents/MacOS/AIRouteGuard"
 rm -f "$here/build/AIRouteGuard-arm64" "$here/build/AIRouteGuard-x86_64"
 
-cp "$root/guard.sh" "$root/install.sh" "$root/uninstall.sh" "$root/status.sh" "$root/local.ai-route-guard.plist" "$out/Contents/Resources/"
+cp "$root/guard.sh" "$root/install.sh" "$root/uninstall.sh" "$root/set-vpn.sh" "$root/status.sh" "$root/local.ai-route-guard.plist" "$out/Contents/Resources/"
 
 # Иконка рисуется кодом (app/icon.swift) и собирается в .icns
 icondir="$here/build/icon"
