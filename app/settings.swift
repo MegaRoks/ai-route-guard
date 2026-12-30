@@ -72,7 +72,7 @@ struct GeneralTab: View {
                 }
                 .disabled(!model.canChooseVPN)
             } footer: {
-                Text("В списке VPN, которые знает macOS. Для смены нужен пароль администратора.")
+                Text("В списке только поддерживаемые VPN-клиенты.")
                     .font(.callout).foregroundStyle(.secondary)
             }
             Section("Служба") {
