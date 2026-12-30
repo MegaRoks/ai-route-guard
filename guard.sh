@@ -58,7 +58,7 @@ GONE_AFTER="${GONE_AFTER:-600}"     # сколько приложения не �
 APP_PROCESS="AIRouteGuard"
 APP_ID="local.ai-route-guard.menubar"
 LABEL="local.ai-route-guard"
-VERSION="2026.12.35"                # отсюда же версию берёт app/build.sh
+VERSION="2026.12.36"                # отсюда же версию берёт app/build.sh
 
 LOG_FILE="/var/log/ai-route-guard.log"   # тот же путь, что в plist
 LOG_MAX=1048576                     # больше - журнал уходит в .1, начинается новый, байт
