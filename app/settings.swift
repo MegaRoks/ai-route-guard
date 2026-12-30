@@ -10,6 +10,7 @@ enum ServiceState { case missing, outdated, current }
 final class SettingsModel: ObservableObject {
     @Published var service: ServiceState = .missing
     @Published var running = false
+    @Published var paused = false          // защиту выключили при выходе
     @Published var login = false
     @Published var systemNotes = false     // разрешены ли системные уведомления
     @Published var serviceVersion = ""
@@ -94,7 +95,7 @@ struct GeneralTab: View {
         switch model.service {
         case .missing: return "не установлена"
         case .outdated: return "отличается от версии в приложении, обновите"
-        case .current: return model.running ? "работает" : "установлена, но не отвечает"
+        case .current: return model.paused ? "защита выключена" : model.running ? "работает" : "установлена, но не отвечает"
         }
     }
 }

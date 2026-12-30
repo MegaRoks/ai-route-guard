@@ -6,9 +6,10 @@
   <string>local.ai-route-guard</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/bin/bash</string>
     <string>/usr/local/sbin/ai-route-guard</string>
   </array>
+  <key>AssociatedBundleIdentifiers</key>
+  <string>local.ai-route-guard.menubar</string>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>

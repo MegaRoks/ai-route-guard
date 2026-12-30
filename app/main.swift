@@ -3,11 +3,13 @@
 // Приложение только читает его, показывает, уведомляет и даёт кнопки.
 
 import AppKit
+import ServiceManagement
 import SwiftUI
 import UserNotifications
 
 let STATUS_PATH = "/var/run/ai-route-guard/status.json"
 let TRIGGER_PATH = "/Library/Application Support/ai-route-guard/check-now"
+let PAUSE_PATH = "/Library/Application Support/ai-route-guard/paused"   // есть файл - защита выключена
 let LOG_PATH = "/var/log/ai-route-guard.log"
 let DAEMON_PLIST = "/Library/LaunchDaemons/local.ai-route-guard.plist"
 let DAEMON_SCRIPT = "/usr/local/sbin/ai-route-guard"
@@ -31,6 +33,7 @@ struct Status: Decodable {
     let problem: String
     let vpn_id: String?      // выбранный VPN и знает ли его macOS; служба старой версии поля не пишет
     let vpn_found: Bool?
+    let paused: Bool?        // защиту выключили при выходе; служба старой версии поле не пишет
     let bypass: String?      // ИИ идёт в обход маршрутов; служба старой версии поле не пишет
 
     var bypassed: Bool { !(bypass ?? "").isEmpty }
@@ -79,7 +82,7 @@ func readStatus() -> Status? {
 }
 
 func level(_ st: Status?) -> Level {
-    guard let st = st else { return .noService }
+    guard let st = st, st.paused != true else { return .noService }
     if st.bypassed || !st.problem.isEmpty || st.verdict == "deny" { return .alert }
     if st.happ_if.isEmpty || st.verdict != "ok" || !st.claudeOK || !st.openaiOK { return .blocked }
     return .ok
@@ -164,6 +167,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                 if !granted && notesEnabled() { self.askForAccess() }
             }
         }
+        resumeProtection()
+        moveLoginItem()
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.refresh() }
     }
@@ -223,6 +228,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     func headline(_ lv: Level) -> String {
         guard let st = status else { return "Служба не работает — ИИ без защиты маршрутов" }
+        if st.paused == true { return "Защита выключена — ИИ идёт по обычным маршрутам" }
         switch lv {
         case .ok: return "Claude и ChatGPT идут через \(vpnName)"
         case .alert:
@@ -317,7 +323,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     func notifyOnChanges(_ lv: Level) {
         let st = status
-        if lv == .noService, prevLevel != nil, prevLevel != .noService {
+        if lv == .noService, st == nil, prevLevel != nil, prevLevel != .noService {
             notify("AI Route Guard", "Служба не отвечает: маршруты Claude и ChatGPT никто не охраняет.", .service)
         }
         if lv != .noService, prevLevel == .noService { clear(.service) }
@@ -362,7 +368,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         let lv = level(status)
         m.addItem(info(headline(lv), bold: true))
 
-        if let st = status {
+        if let st = status, st.paused == true {
+            m.addItem(action("Включить защиту", #selector(resumeProtection)))
+        } else if let st = status {
             if !st.country.isEmpty { m.addItem(info("Выход: \(st.country) · \(st.egress_ip)")) }
             m.addItem(info(st.happ_if.isEmpty ? "\(vpnName): " + (st.vpn_found == false ? "не найден" : "не подключён")
                                               : "\(vpnName): подключён (\(st.happ_if))"))
@@ -378,8 +386,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
 
         m.addItem(.separator())
-        m.addItem(action("Проверить сейчас", #selector(checkNow), enabled: status != nil))
-        if let st = status, st.happ_if.isEmpty || st.verdict == "deny" { m.addItem(action("Открыть \(vpnName)", #selector(openVPN))) }
+        m.addItem(action("Проверить сейчас", #selector(checkNow), enabled: status != nil && status?.paused != true))
+        if let st = status, st.paused != true, st.happ_if.isEmpty || st.verdict == "deny" { m.addItem(action("Открыть \(vpnName)", #selector(openVPN))) }
         if let st = status, st.bypassed || !st.problem.isEmpty { m.addItem(action("Открыть настройки сети", #selector(openNetwork))) }
         // Службу пора поставить или обновить - пункт прямо в меню; остальное в настройках
         switch serviceState() {
@@ -451,13 +459,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         let fm = FileManager.default
         guard fm.fileExists(atPath: DAEMON_PLIST), fm.fileExists(atPath: DAEMON_SCRIPT) else { return .missing }
         guard let own = Bundle.main.path(forResource: "guard", ofType: "sh") else { return .current }
-        return fm.contentsEqual(atPath: own, andPath: DAEMON_SCRIPT) ? .current : .outdated
+        guard fm.contentsEqual(atPath: own, andPath: DAEMON_SCRIPT) else { return .outdated }
+        guard let plist = Bundle.main.path(forResource: "local.ai-route-guard", ofType: "plist") else { return .current }
+        return fm.contentsEqual(atPath: plist, andPath: DAEMON_PLIST) ? .current : .outdated
     }
 
     func updateSettings() {
         settings.service = serviceState()
         settings.running = status != nil
-        settings.login = FileManager.default.fileExists(atPath: LOGIN_AGENT)
+        settings.paused = status?.paused == true
+        settings.login = loginEnabled()
         settings.canChooseVPN = status?.vpn_id != nil
         settings.vpnID = status?.vpn_id ?? DEFAULT_VPN
         scanVPNs()
@@ -514,14 +525,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         updateSettings()
     }
 
+    // Запуск при входе - штатный объект входа macOS. Свой файл в LaunchAgents - запасной путь и наследие прежних версий.
+    func loginEnabled() -> Bool {
+        SMAppService.mainApp.status == .enabled || FileManager.default.fileExists(atPath: LOGIN_AGENT)
+    }
+
+    func moveLoginItem() {
+        guard FileManager.default.fileExists(atPath: LOGIN_AGENT) else { return }
+        if SMAppService.mainApp.status != .enabled { try? SMAppService.mainApp.register() }
+        if SMAppService.mainApp.status == .enabled { try? FileManager.default.removeItem(atPath: LOGIN_AGENT) }
+    }
+
     @objc func toggleLogin() {
         let fm = FileManager.default
         defer { updateSettings() }
         do {
-            if fm.fileExists(atPath: LOGIN_AGENT) {
-                try fm.removeItem(atPath: LOGIN_AGENT)
+            if loginEnabled() {
+                if SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister() }
+                if fm.fileExists(atPath: LOGIN_AGENT) { try fm.removeItem(atPath: LOGIN_AGENT) }
                 notify("AI Route Guard", "Запуск при входе выключен")
                 return
+            }
+            try? SMAppService.mainApp.register()
+            switch SMAppService.mainApp.status {
+            case .enabled:
+                notify("AI Route Guard", "Запуск при входе включён")
+                return
+            case .requiresApproval:   // запуск запретили в Системных настройках, разрешить можно только там
+                SMAppService.openSystemSettingsLoginItems()
+                notify("AI Route Guard", "Разрешите AI Route Guard в «Объектах входа».")
+                return
+            default: break
             }
             let plist: [String: Any] = [
                 "Label": "local.ai-route-guard.app",
@@ -537,7 +571,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
     }
 
-    @objc func quit() { NSApp.terminate(nil) }
+    // MARK: выход
+
+    @objc func resumeProtection() {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: PAUSE_PATH) else { return }
+        do { try fm.removeItem(atPath: PAUSE_PATH) }
+        catch { notify("AI Route Guard", "Не удалось включить защиту: \(error.localizedDescription)") }
+    }
+
+    // Служба работает и без приложения, поэтому при выходе спрашиваем, что делать с защитой.
+    // Старая служба выключаться не умеет, а при выходе из системы и перезагрузке вопроса нет.
+    @objc func quit() {
+        guard let st = status, st.paused == false else { NSApp.terminate(nil); return }
+        let a = NSAlert()
+        a.messageText = "Оставить защиту включённой?"
+        a.informativeText = "Служба работает и без значка в меню: если \(vpnName) отключится, Claude и ChatGPT будут заблокированы.\n\n"
+            + "Если выключить защиту, они пойдут по обычным маршрутам, пока вы снова не запустите приложение."
+        a.addButton(withTitle: "Оставить и выйти")
+        a.addButton(withTitle: "Выключить и выйти")
+        a.addButton(withTitle: "Отмена")
+        NSApp.activate(ignoringOtherApps: true)
+        switch a.runModal() {
+        case .alertFirstButtonReturn: NSApp.terminate(nil)
+        case .alertSecondButtonReturn:
+            if FileManager.default.createFile(atPath: PAUSE_PATH, contents: Data()) { NSApp.terminate(nil) }
+            else { notify("AI Route Guard", "Не удалось выключить защиту: нет доступа к \(PAUSE_PATH).") }
+        default: break
+        }
+    }
 }
 
 let app = NSApplication.shared

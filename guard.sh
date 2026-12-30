@@ -19,7 +19,8 @@
 #
 # Запуск: от root через launchd (см. install.sh).
 # Проверка без изменений: DRY_RUN=1 STATE=/tmp/ips ./guard.sh --once
-# Снять все маршруты службы: ./guard.sh --cleanup (вызывает uninstall.sh)
+# Удалить службу и все её маршруты: ./guard.sh --uninstall (вызывает uninstall.sh)
+# Если службу поставили из приложения и его удалили, служба через GONE_AFTER секунд удаляет себя сама.
 
 set -u
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
@@ -51,7 +52,12 @@ STATE6="${STATE6:-${STATE}6}"                  # то же для IPv6
 # Для приложения в строке меню
 STATUS_FILE="${STATUS_FILE:-/var/run/ai-route-guard/status.json}"   # пишет только root, читают все
 TRIGGER="${TRIGGER:-/Library/Application Support/ai-route-guard/check-now}"  # приложение создаёт - служба проверяет сразу
+PAUSE_FILE="${PAUSE_FILE:-/Library/Application Support/ai-route-guard/paused}"  # есть файл - защита выключена из приложения
+APP_FILE="${APP_FILE:-/var/db/ai-route-guard.app}"   # где лежит приложение; пишет install.sh, без приложения файла нет
+GONE_AFTER="${GONE_AFTER:-600}"     # сколько приложения не должно быть, прежде чем служба удалит себя, с
 APP_PROCESS="AIRouteGuard"
+APP_ID="local.ai-route-guard.menubar"
+LABEL="local.ai-route-guard"
 VERSION="2026.12.35"                # отсюда же версию берёт app/build.sh
 
 LOG_FILE="/var/log/ai-route-guard.log"   # тот же путь, что в plist
@@ -238,6 +244,7 @@ sync_openai() { # $1 = utun Happ или пусто, $2 = 1 если можно �
   EXPIRED=""
   [ -n "$plan" ] || return 0
   printf '%s\n' "$plan" | while read -r cmd; do R $cmd || log "ОШИБКА: route $cmd"; done
+  if [ "${3:-0}" = 1 ]; then log "маршруты ChatGPT сняты"; return 0; fi
   adds=$(printf '%s\n' "$plan" | grep -c -- '-interface')
   dels=$(printf '%s\n' "$plan" | grep -c '^delete .*/32')
   if [ "$adds" -gt 0 ]; then log "ChatGPT -> $1 ($VPN_LABEL): $adds адресов"
@@ -421,20 +428,81 @@ write_status() { # $1 = сейчас, $2 = utun Happ или пусто
   fi
   dir=$(dirname "$STATUS_FILE"); [ -d "$dir" ] || mkdir -p -m 755 "$dir"
   tmp="$STATUS_FILE.tmp"
-  printf '{"version":"%s","ts":%s,"happ_if":"%s","verdict":"%s","country":"%s","egress_ip":"%s","primary_if":"%s","claude_via":"%s","openai_total":%s,"openai_via_happ":%s,"openai6_open":%s,"problem":"%s","bypass":"%s","vpn_id":"%s","vpn_found":%s}\n' \
+  printf '{"version":"%s","ts":%s,"happ_if":"%s","verdict":"%s","country":"%s","egress_ip":"%s","primary_if":"%s","claude_via":"%s","openai_total":%s,"openai_via_happ":%s,"openai6_open":%s,"problem":"%s","bypass":"%s","vpn_id":"%s","vpn_found":%s,"paused":%s}\n' \
     "$VERSION" "$1" "$2" "$verdict" "$egress_country" "$egress_ip" "$pif" \
-    "$claude_via" "$total" "$via" "$OPEN6" "$CUR_PROBLEM" "$BYPASS" "$VPN_ID" "$([ "$VPN_FOUND" = 1 ] && echo true || echo false)" > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$STATUS_FILE"
+    "$claude_via" "$total" "$via" "$OPEN6" "$CUR_PROBLEM" "$BYPASS" "$VPN_ID" "$([ "$VPN_FOUND" = 1 ] && echo true || echo false)" \
+    "$([ "$paused" = 1 ] && echo true || echo false)" > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$STATUS_FILE"
 }
 
-if [ "$MODE" = "--cleanup" ]; then
+# --- Выключение и удаление ---
+
+X() { if [ "$DRY_RUN" = 1 ]; then echo "  [dry-run] $*"; else "$@"; fi; }
+
+# Снимает все маршруты службы. Список адресов ChatGPT остаётся: пригодится, когда защиту включат снова.
+cleanup_routes() {
+  local p
   ROUTES=$(netstat -rn -f inet 2>/dev/null)
-  load_vpn; find_vpn
-  sync_openai "$VPN_IF" 0 1
+  sync_openai "" 0 1
   sync_openai6 1
-  rm -f "$STATE" "$STATE6"
-  log "маршруты ChatGPT сняты"
+  for p in $TUNNEL $BLACKHOLE; do has_route "${p%%|*}" any && R delete -net "${p#*|}"; done
+  R delete -inet6 -net "$BLACKHOLE6"
+  return 0
+}
+
+remove_files() { # пути постоянные, чтобы переменные окружения не увели rm в другое место
+  X rm -f "/Library/LaunchDaemons/$LABEL.plist" /usr/local/sbin/ai-route-guard \
+    /var/db/ai-route-guard.ips /var/db/ai-route-guard.ips6 /var/db/ai-route-guard.vpn /var/db/ai-route-guard.app
+  X rm -rf "/Library/Application Support/ai-route-guard" /var/run/ai-route-guard
+}
+
+# Приложение удалили: убираем всё, что от него осталось. Последняя команда завершает и саму службу.
+remove_self() {
+  local f
+  log "приложения нет $app_gone с, удаляю службу"
+  cleanup_routes
+  remove_files
+  for f in /Users/*/Library/LaunchAgents/$LABEL.app.plist; do [ -f "$f" ] && X rm -f "$f"; done
+  X rm -f "$LOG_FILE" "$LOG_FILE.1"
+  if [ "$DRY_RUN" = 0 ]; then as_user defaults delete "$APP_ID" >/dev/null 2>&1; fi
+  notify "AI Route Guard удалён вместе со службой. Claude и ChatGPT больше не защищены."
+  sleep 3   # уведомление показывает отдельный процесс, даём ему успеть
+  X launchctl bootout "system/$LABEL"
   exit 0
-fi
+}
+
+# Считаем только время, когда служба работала: за ночь во сне приложение могли просто не успеть заменить.
+app_gone=0; app_tick=0
+check_app() { # $1 = сейчас
+  local app="" step
+  [ -f "$APP_FILE" ] && IFS= read -r app < "$APP_FILE"
+  [[ "$app" == /*.app ]] || return 0
+  step=$(($1 - app_tick)); app_tick=$1
+  [ "$step" -ge 0 ] || step=0
+  [ "$step" -le 30 ] || step=30
+  # Нет самой папки - скорее всего, не подключён диск. Запущено - значит, приложение перенесли.
+  if [ -d "$app" ] || [ ! -d "${app%/*}" ] || pgrep -x "$APP_PROCESS" >/dev/null 2>&1; then
+    [ "$app_gone" -gt 0 ] && log "приложение снова на месте"
+    app_gone=0
+    return 0
+  fi
+  if [ "$app_gone" = 0 ]; then
+    app_gone=1; log "приложения нет в $app; если не вернётся за $GONE_AFTER с, служба удалит себя"
+    return 0
+  fi
+  app_gone=$((app_gone + step))
+  [ "$app_gone" -lt "$GONE_AFTER" ] || remove_self
+}
+
+paused=0
+case "$MODE" in
+  --cleanup)   # так службу снимает uninstall.sh прежних версий
+    cleanup_routes; X rm -f "$STATE" "$STATE6"; exit 0 ;;
+  --uninstall)
+    X launchctl bootout "system/$LABEL" 2>/dev/null
+    # Пока служба завершается, она может вернуть маршруты, поэтому ждём её остановки
+    for i in 1 2 3 4 5 6 7 8 9 10; do launchctl print "system/$LABEL" >/dev/null 2>&1 || break; sleep 1; done
+    cleanup_routes; remove_files; exit 0 ;;
+esac
 
 prev_if="-"
 verdict="unknown"   # unknown | ok | deny
@@ -445,10 +513,28 @@ load_vpn
 log "старт (VPN=$VPN_LABEL, DENY=$DENY_COUNTRIES, DRY_RUN=$DRY_RUN)"
 
 while :; do
+  now=$(date +%s)
+  check_app "$now"
+  load_vpn
+
+  if [ -e "$PAUSE_FILE" ]; then   # «Выключить и выйти» в приложении; при запуске оно файл удаляет
+    if [ "$paused" = 0 ]; then
+      paused=1; cleanup_routes
+      verdict="unknown"; egress_country=""; egress_ip=""; CUR_PROBLEM=""; BYPASS=""; bypass_hits=0
+      log "защита выключена из приложения"
+    fi
+    write_status "$now" ""
+    [ "$ONCE" = 1 ] && break
+    sleep "$POLL"
+    continue
+  fi
+  if [ "$paused" = 1 ]; then
+    paused=0; prev_if="-"; last_resolve=0; log "защита снова включена"
+  fi
+
   ROUTES=$(netstat -rn -f inet 2>/dev/null)
   ensure_blackhole
-  load_vpn; find_vpn; ifc=$VPN_IF
-  now=$(date +%s)
+  find_vpn; ifc=$VPN_IF
 
   if [ -e "$TRIGGER" ]; then   # «Проверить сейчас» из приложения; файл только удаляем, не читаем
     rm -f "$TRIGGER"; last_check=0; last_resolve=0; last_bypass=0; log "проверка по запросу из приложения"
