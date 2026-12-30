@@ -148,6 +148,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     let settings = SettingsModel()
     var settingsWindow: NSWindow?
     var lastVPNScan = Date.distantPast
+    var nextUpdateCheck = Date.distantPast
+    var latestVersion = ""
 
     func applicationDidFinishLaunching(_ n: Notification) {
         menu.delegate = self
@@ -176,6 +178,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         notifyOnChanges(lv)
         prevLevel = lv
         if settingsWindow?.isVisible == true { updateSettings() }
+        checkUpdate()
+    }
+
+    func checkUpdate() {
+        guard Date() >= nextUpdateCheck else { return }
+        nextUpdateCheck = Date().addingTimeInterval(UPDATE_RETRY)
+        fetchLatestVersion { [weak self] version in
+            guard let self = self, let version = version else { return }
+            self.latestVersion = version
+            self.nextUpdateCheck = Date().addingTimeInterval(UPDATE_EVERY)
+        }
     }
 
     // Имя VPN стоит и на кнопках уведомлений, поэтому при смене VPN кнопки регистрируем заново.
@@ -374,6 +387,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         case .outdated: m.addItem(action("Обновить службу…", #selector(installService)))
         case .current: break
         }
+        let own = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+        if isNewer(latestVersion, than: own) { m.addItem(action("Скачать версию \(latestVersion)…", #selector(openUpdate))) }
 
         m.addItem(.separator())
         checkAccess()   // ответ придёт позже, пункт ниже опирается на прошлую проверку
@@ -424,6 +439,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     @objc func openNetwork() {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Network-Settings.extension")!)
+    }
+
+    @objc func openUpdate() {
+        NSWorkspace.shared.open(URL(string: RELEASES_URL + "/tag/" + latestVersion)!)
     }
 
     // MARK: окно настроек

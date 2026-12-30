@@ -137,7 +137,7 @@ struct AboutTab: View {
             }
             Text("Пускает Claude и ChatGPT только через выбранный VPN: \(displayName(model.vpnID)). Нет его — трафик к ним блокируется.")
                 .multilineTextAlignment(.center).padding(.top, 8)
-            Link("Версии и изменения", destination: URL(string: "https://github.com/MegaRoks/ai-route-guard/releases")!)
+            Link("Версии и изменения", destination: URL(string: RELEASES_URL)!)
                 .padding(.top, 4)
         }
         .padding(24)
