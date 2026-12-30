@@ -2,7 +2,8 @@
 # Состояние без root: куда сейчас идёт Claude и что видит claude.ai.
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 echo "== служба"
-launchctl print system/local.ai-route-guard 2>/dev/null | awk '/^\tstate|pid =/' || echo "не установлена"
+launchctl print system/local.ai-route-guard 2>/dev/null | awk '/^\tstate|pid =/ { print; f = 1 } END { exit !f }' ||
+  { [ -f /Library/LaunchDaemons/local.ai-route-guard.plist ] && echo "установлена, но не запущена" || echo "не установлена"; }
 echo "== VPN для ИИ: $(cat /var/db/ai-route-guard.vpn 2>/dev/null || echo su.ffg.happ)"
 echo "== маршруты"
 netstat -rn -f inet | awk 'NR == 4 || $1 ~ /^160\.79\.10[45]/'
