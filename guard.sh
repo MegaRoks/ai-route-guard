@@ -52,7 +52,7 @@ STATE6="${STATE6:-${STATE}6}"                  # то же для IPv6
 STATUS_FILE="${STATUS_FILE:-/var/run/ai-route-guard/status.json}"   # пишет только root, читают все
 TRIGGER="${TRIGGER:-/Library/Application Support/ai-route-guard/check-now}"  # приложение создаёт - служба проверяет сразу
 APP_PROCESS="AIRouteGuard"
-VERSION="2026.12.34"                # отсюда же версию берёт app/build.sh
+VERSION="2026.12.35"                # отсюда же версию берёт app/build.sh
 
 LOG_FILE="/var/log/ai-route-guard.log"   # тот же путь, что в plist
 LOG_MAX=1048576                     # больше - журнал уходит в .1, начинается новый, байт
